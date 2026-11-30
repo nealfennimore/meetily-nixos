@@ -59,7 +59,7 @@ The patches are in `pkgs/meetily/patches/`, and `package.nix` applies them in th
 | Patch | Task | Change |
 |---|---|---|
 | `0001-openai-compatible-transcription.patch` | M4 | The transcription provider `openaiCompatible` (see "Transcription and summary providers") |
-| `0002-speaker-diarization.patch` | M3 | Speaker identification after the recording (see "Speaker identification") |
+| `0002-speaker-diarization.patch` | M3, M5 | Speaker identification after the recording, remote or local (see "Speaker identification") |
 
 The build runs only the tests of the patches: `checkFlags = [ "openai_compatible" "diarization" ]` selects the tests whose names contain one of these texts. Most upstream tests need audio devices or model files.
 
@@ -139,34 +139,49 @@ Analytics (PostHog) is off by default (`analyticsOptedIn = false`).
 
 ## Speaker identification
 
-Patch `0002` adds a local speaker identification pass. Upstream speaker diarization is in the paid Pro edition. This patch is our own code and copies nothing from Pro.
+Patch `0002` adds a speaker identification pass. Upstream speaker diarization is in the paid Pro edition. This patch is our own code and copies nothing from Pro.
+
+The pass has two engines:
+
+| Engine | Where it runs | Default | Limit |
+|---|---|---|---|
+| GoModel (audio.cpp) | audio.cpp with Nemotron 3 Diarization on fwdesktop, through GoModel | Yes, if the `openaiCompatible` provider has a base URL | 100 MiB in one request, about 54 minutes |
+| This computer (sherpa-onnx) | fw16 | Only without that base URL | No length limit |
 
 To identify the speakers of a meeting:
 
 1. Open the meeting.
 2. Click **Speakers** above the transcript.
-3. Optional: type the number of speakers. If you leave it empty, the clustering finds the number.
-4. Click **Identify speakers**.
-5. To give a speaker a name, type the name next to the label, then click **Save names**.
+3. Choose the engine.
+4. Local engine only, optional: type the number of speakers. If you leave it empty, the clustering finds the number.
+5. Click **Identify speakers**.
+6. To give a speaker a name, type the name next to the label, then click **Save names**.
 
 How it works:
 
 - The pass decodes the saved recording of the meeting. The recording is the mix of the microphone and the system audio, so your own voice is one of the speakers.
-- sherpa-onnx (from nixpkgs, through its C API) finds the speaker turns. It uses two models: pyannote segmentation 3.0 (MIT) and the 3D-Speaker CAM++ VoxCeleb model (3D-Speaker is Apache-2.0).
+- The remote engine sends the recording as a 16 kHz mono WAV to `POST <origin>/p/audiocpp/audio/transcriptions/details` with the model `nemotron-3-diar`. The audio leaves the computer.
+- The remote engine has no settings of its own. It uses the base URL and the API key of the `openaiCompatible` transcription provider. It removes a trailing `/v1` from the base URL, because the passthrough route of GoModel is not under `/v1`. For example, `https://gomodel.example/v1` gives `https://gomodel.example/p/audiocpp/audio/transcriptions/details`.
+- audio.cpp finds the number of speakers itself, up to 8. It splits one turn into short segments at each pause. The pass joins consecutive segments of one speaker with a gap of at most 1 s.
+- The local engine is sherpa-onnx (from nixpkgs, through its C API). It uses two models: pyannote segmentation 3.0 (MIT) and the 3D-Speaker CAM++ VoxCeleb model (3D-Speaker is Apache-2.0).
 - Each transcript segment gets the speaker with the largest overlap. A segment with no turn within 1 s gets no label.
 - The labels go into `transcripts.speaker`. The transcript, the copied text, and the summary input show them.
 - If two speakers get the same name, they become one speaker.
 
 Limits:
 
-- The automatic speaker count can split one person into two speakers. On the test fixture, the default clustering threshold (0.5) gave a third speaker for some alignments of the audio: a shift of 10 ms, 250 ms, or 500 ms. With the count set to 2, all 12 tested shifts gave the 2 correct speakers. If the automatic count splits a person, type the number of speakers and run again, or give the two labels the same name.
+- GoModel accepts at most 100 MiB in one request, its hard maximum. For a recording above that, about 54 minutes, the remote engine sends nothing and tells you to use the local engine.
+- If the remote engine fails, the dialog shows the reason: GoModel not reachable, an HTTP error with its status, or a recording that is too long. The transcript and the old speaker names do not change.
+- Local engine: the automatic speaker count can split one person into two speakers. On the test fixture, the default clustering threshold (0.5) gave a third speaker for some alignments of the audio: a shift of 10 ms, 250 ms, or 500 ms. With the count set to 2, all 12 tested shifts gave the 2 correct speakers. If the automatic count splits a person, type the number of speakers and run again, or give the two labels the same name.
 - A new run replaces all speaker names of the meeting, also the names that you typed.
 - Retranscription (**Enhance**) writes new transcript segments without speakers. Run **Speakers** again after it.
 - The pass runs only when you click the button, not after each recording.
 
 The models are fixed-output fetches from Hugging Face (`pkgs/meetily/diarization-models.nix`). The hashes are the LFS sha256 values from the Hugging Face API. The wrapper sets `MEETILY_DIARIZATION_SEGMENTATION_MODEL` and `MEETILY_DIARIZATION_EMBEDDING_MODEL` to the store paths.
 
-The test `diarization_two_speaker_fixture` runs in the package build. Its fixture (`pkgs/meetily/diarization-fixture.nix`) has two synthetic espeak-ng voices in four turns. The test sets the count to 2. It requires two distinct labels in the order A B A B, and each turn boundary within 1 s of the truth.
+The test `diarization_remote_two_speaker_fixture` runs in the package build. It starts a real `audiocpp_server` (`pkgs/audio-cpp`, the same build and model as on fwdesktop) and runs the remote engine against it with the fixture below. It requires two distinct labels in the order A B A B, each turn boundary within 1 s of the truth, and an HTTP error for an unknown model. `diarization_remote_failure_keeps_the_transcript` checks that a failed run leaves the speaker names as they were.
+
+The test `diarization_two_speaker_fixture` runs in the package build too. Its fixture (`pkgs/meetily/diarization-fixture.nix`) has two synthetic espeak-ng voices in four turns. The test sets the count to 2. It requires two distinct labels in the order A B A B, and each turn boundary within 1 s of the truth.
 
 ## Audio capture and runtime libraries
 
@@ -183,5 +198,6 @@ The upstream `.deb` declares `libvulkan1`, `libpulse0`, and `libasound2`. This p
 
 - M1: Nix package and home-manager module for Meetily v0.5.0.
 - M2: Enable Meetily on fw16 and connect it to GoModel.
-- M3: Speaker diarization patch (patch `0002`).
+- M3: Speaker diarization patch (patch `0002`), local engine.
+- M5: Remote diarization engine through GoModel (patch `0002`).
 - M4: OpenAI-compatible transcription provider patch (patch `0001`).
