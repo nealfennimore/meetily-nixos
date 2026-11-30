@@ -13,6 +13,7 @@ language, and an optional "Authorization: Bearer <key>" header.
   transcript_settings.openaiCompatibleApiKey.
 - engine.rs, retranscription.rs, import.rs: use the provider.
 - UI: OpenAICompatibleTranscriptSettings.tsx in the transcription settings.
+  LanguageSelection.tsx uses the provider type of TranscriptSettings.tsx.
   The retranscribe and import dialogs offer the remote model.
 
 diff --git a/frontend/src-tauri/migrations/20261130000000_add_openai_compatible_transcription.sql b/frontend/src-tauri/migrations/20261130000000_add_openai_compatible_transcription.sql
@@ -906,6 +907,27 @@ index 56995a9..67c1d29 100644
                                  </SelectItem>
                                ))}
                              </SelectContent>
+diff --git a/frontend/src/components/LanguageSelection.tsx b/frontend/src/components/LanguageSelection.tsx
+index 1ce0b99..8881b0f 100644
+--- a/frontend/src/components/LanguageSelection.tsx
++++ b/frontend/src/components/LanguageSelection.tsx
+@@ -3,6 +3,7 @@ import { Globe } from 'lucide-react';
+ import Analytics from '@/lib/analytics';
+ import { toast } from 'sonner';
+ import { useConfig } from '@/contexts/ConfigContext';
++import type { TranscriptModelProps } from './TranscriptSettings';
+ 
+ export interface Language {
+   code: string;
+@@ -118,7 +119,7 @@ interface LanguageSelectionProps {
+   selectedLanguage: string;
+   onLanguageChange: (language: string) => void;
+   disabled?: boolean;
+-  provider?: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
++  provider?: TranscriptModelProps['provider'];
+ }
+ 
+ export function LanguageSelection({
 diff --git a/frontend/src/components/MeetingDetails/RetranscribeDialog.tsx b/frontend/src/components/MeetingDetails/RetranscribeDialog.tsx
 index 54298ce..a561141 100644
 --- a/frontend/src/components/MeetingDetails/RetranscribeDialog.tsx
