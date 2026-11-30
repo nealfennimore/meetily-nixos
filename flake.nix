@@ -9,6 +9,22 @@
       pkgs = nixpkgs.legacyPackages.${system};
     in
     {
+      packages.${system} = rec {
+        meetily = pkgs.callPackage ./pkgs/meetily/package.nix { };
+        default = meetily;
+      };
+
+      homeManagerModules = rec {
+        meetily = import ./modules/home-manager.nix self;
+        default = meetily;
+      };
+
+      checks.${system} = {
+        meetily-starts = pkgs.callPackage ./checks/meetily-starts.nix {
+          meetily = self.packages.${system}.meetily;
+        };
+      };
+
       formatter.${system} = pkgs.nixpkgs-fmt;
     };
 }
