@@ -36,6 +36,9 @@ let
   # Speaker diarization (patch 0002): models and the test fixture.
   diarizationModels = callPackage ./diarization-models.nix { };
   diarizationFixture = callPackage ./diarization-fixture.nix { };
+  # The remote engine (patch 0002, M5) is tested against a real
+  # audiocpp_server with the same model as on fwdesktop.
+  audioCpp = callPackage ../audio-cpp/package.nix { };
   triple = stdenv.hostPlatform.rust.rustcTarget;
 in
 rustPlatform.buildRustPackage (finalAttrs: {
@@ -234,7 +237,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # Most upstream tests need audio devices and model files. Run only the
   # tests of the patches: their names contain "openai_compatible" or
   # "diarization". They use a local fake HTTP server on 127.0.0.1, an
-  # in-memory SQLite database, and the diarization models and fixture.
+  # in-memory SQLite database, the diarization models and fixture, and a
+  # real audiocpp_server on 127.0.0.1 for the remote diarization engine.
   doCheck = true;
   cargoTestFlags = [ "--lib" ];
   checkFlags = [ "openai_compatible" "diarization" ];
@@ -243,6 +247,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
     export MEETILY_DIARIZATION_EMBEDDING_MODEL=${diarizationModels.embedding}
     export MEETILY_DIARIZATION_TEST_WAV=${diarizationFixture}/two-speakers.wav
     export MEETILY_DIARIZATION_TEST_TRUTH=${diarizationFixture}/truth.txt
+    export MEETILY_DIARIZATION_TEST_AUDIOCPP=${lib.getExe audioCpp}
+    export MEETILY_DIARIZATION_TEST_AUDIOCPP_MODEL=${audioCpp.models.nemotron-3-diar}
     export MEETILY_DIARIZATION_TEST_REQUIRED=1
   '';
 

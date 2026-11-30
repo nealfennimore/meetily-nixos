@@ -2,20 +2,29 @@ nixos-transcription patch 0002: speaker diarization.
 
 Base: Meetily v0.5.0 with patch 0001 applied.
 
-Adds a local speaker identification pass for a saved meeting. It decodes
-the recording, finds the speaker turns with the sherpa-onnx C API (pyannote
-segmentation 3.0 and a speaker embedding model), and writes "Speaker 1",
-"Speaker 2", ... into transcripts.speaker (upstream has the column but does
-not fill it). The user can rename a speaker. Our own code, MIT; nothing from
+Adds a speaker identification pass for a saved meeting. It decodes the
+recording, finds the speaker turns, and writes "Speaker 1", "Speaker 2",
+... into transcripts.speaker (upstream has the column but does not fill
+it). The user can rename a speaker. Our own code, MIT; nothing from
 Meetily Pro.
+
+Two engines (M5):
+- remote, the default if the openaiCompatible provider of patch 0001 has
+  a base URL: audio.cpp through GoModel, POST
+  <origin>/p/audiocpp/audio/transcriptions/details, with the key of that
+  provider. Consecutive segments of one speaker with a gap of at most 1 s
+  become one turn. At most 100 MiB in one request (about 54 minutes).
+- local: the sherpa-onnx C API (pyannote segmentation 3.0 and a speaker
+  embedding model).
 
 - build.rs: if SHERPA_ONNX_LIB_DIR is set, link libsherpa-onnx-c-api and set
   cfg(sherpa_diarization).
-- New: src/diarization/ (mod.rs, assign.rs, engine.rs) with the commands
-  api_diarize_meeting, api_rename_speaker, api_get_meeting_speakers.
+- New: src/diarization/ (mod.rs, assign.rs, engine.rs, remote.rs) with the
+  commands api_diarize_meeting, api_rename_speaker,
+  api_get_meeting_speakers, api_diarization_engines.
 - models.rs, api.rs, meeting.rs: transcripts carry the speaker.
-- UI: SpeakersDialog.tsx and a Speakers button; the transcript shows the
-  label; copy and summary text include it.
+- UI: SpeakersDialog.tsx (engine choice) and a Speakers button; the
+  transcript shows the label; copy and summary text include it.
 
 diff --git a/frontend/src-tauri/build.rs b/frontend/src-tauri/build.rs
 index 4b4ede0..f9ad4b2 100644
@@ -415,31 +424,37 @@ index 0000000..bb68e78
 +}
 diff --git a/frontend/src-tauri/src/diarization/mod.rs b/frontend/src-tauri/src/diarization/mod.rs
 new file mode 100644
-index 0000000..b4e10c2
+index 0000000..9e16b46
 --- /dev/null
 +++ b/frontend/src-tauri/src/diarization/mod.rs
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,663 @@
 +// diarization/mod.rs
 +//
 +// nixos-transcription patch 0002: speaker diarization after the recording.
 +// This code is not in upstream Meetily and copies nothing from Meetily Pro.
 +//
 +// The pass reads the saved recording of a meeting (the mixed microphone and
-+// system audio), finds the speaker turns with sherpa-onnx (pyannote
-+// segmentation 3.0 and a speaker embedding model), and writes "Speaker 1",
++// system audio), finds the speaker turns, and writes "Speaker 1",
 +// "Speaker 2", ... into `transcripts.speaker`. The user can rename a label.
 +//
-+// The package sets the model paths in the environment:
-+//   MEETILY_DIARIZATION_SEGMENTATION_MODEL
-+//   MEETILY_DIARIZATION_EMBEDDING_MODEL
++// Two engines find the turns:
++// - remote (default if the OpenAI-compatible transcription provider has a
++//   base URL): audio.cpp through the passthrough route of GoModel, see
++//   remote.rs.
++// - local: sherpa-onnx on this computer (pyannote segmentation 3.0 and a
++//   speaker embedding model), see engine.rs. The package sets the model
++//   paths in the environment:
++//     MEETILY_DIARIZATION_SEGMENTATION_MODEL
++//     MEETILY_DIARIZATION_EMBEDDING_MODEL
 +
 +pub mod assign;
 +#[cfg(sherpa_diarization)]
 +mod engine;
++pub mod remote;
 +
 +use assign::{SpeakerTurn, MAX_GAP_SECONDS};
 +use log::info;
-+use serde::Serialize;
++use serde::{Deserialize, Serialize};
 +use sqlx::SqlitePool;
 +use std::path::Path;
 +
@@ -452,6 +467,66 @@ index 0000000..b4e10c2
 +    pub speakers: Vec<String>,
 +    pub labeled_segments: usize,
 +    pub total_segments: usize,
++    /// "remote" or "local".
++    pub engine: String,
++}
++
++/// The engine that finds the speaker turns.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum DiarizationEngine {
++    Remote,
++    Local,
++}
++
++impl DiarizationEngine {
++    fn name(self) -> &'static str {
++        match self {
++            DiarizationEngine::Remote => "remote",
++            DiarizationEngine::Local => "local",
++        }
++    }
++}
++
++/// What the Speakers dialog shows before a run.
++#[derive(Debug, Clone, Serialize, PartialEq)]
++pub struct DiarizationEngines {
++    /// The engine that a run uses if the user does not choose one.
++    pub default_engine: DiarizationEngine,
++    /// The remote engine needs the base URL of the OpenAI-compatible
++    /// transcription provider.
++    pub remote_available: bool,
++    /// The origin of the remote endpoint, for the dialog. No key, no path.
++    pub remote_origin: Option<String>,
++    /// The local engine needs a build with sherpa-onnx.
++    pub local_available: bool,
++}
++
++fn local_available() -> bool {
++    cfg!(sherpa_diarization)
++}
++
++/// The engines for the saved settings. The remote engine is the default if
++/// the OpenAI-compatible provider has a valid base URL.
++pub async fn available_engines(pool: &SqlitePool) -> Result<DiarizationEngines, String> {
++    use crate::database::repositories::setting::SettingsRepository;
++    let saved = SettingsRepository::get_transcript_config(pool)
++        .await
++        .map_err(|e| format!("Failed to read the transcript settings: {}", e))?;
++    let endpoint = saved
++        .and_then(|r| r.openai_compatible_base_url)
++        .and_then(|b| remote::details_endpoint(&b).ok());
++    let remote_available = endpoint.is_some();
++    Ok(DiarizationEngines {
++        default_engine: if remote_available || !local_available() {
++            DiarizationEngine::Remote
++        } else {
++            DiarizationEngine::Local
++        },
++        remote_available,
++        remote_origin: endpoint.map(|e| crate::utils::url_origin_for_log(&e)),
++        local_available: local_available(),
++    })
 +}
 +
 +fn model_path(var: &str) -> Result<String, String> {
@@ -481,8 +556,8 @@ index 0000000..b4e10c2
 +    }
 +}
 +
-+/// Decode an audio file and diarize it.
-+pub fn diarize_file(path: &Path, num_speakers: Option<i32>) -> Result<Vec<SpeakerTurn>, String> {
++/// Decode an audio file to 16 kHz mono samples.
++pub fn decode_file(path: &Path) -> Result<Vec<f32>, String> {
 +    let decoded = crate::audio::decoder::decode_audio_file(path)
 +        .map_err(|e| format!("Failed to decode {}: {}", path.display(), e))?;
 +    let samples = decoded.to_whisper_format();
@@ -491,7 +566,12 @@ index 0000000..b4e10c2
 +        samples.len() as f64 / 16_000.0,
 +        path.display()
 +    );
-+    diarize_samples(&samples, num_speakers)
++    Ok(samples)
++}
++
++/// Decode an audio file and diarize it with the local engine.
++pub fn diarize_file(path: &Path, num_speakers: Option<i32>) -> Result<Vec<SpeakerTurn>, String> {
++    diarize_samples(&decode_file(path)?, num_speakers)
 +}
 +
 +/// Write the speaker label of each transcript segment of a meeting. A
@@ -541,6 +621,7 @@ index 0000000..b4e10c2
 +        speakers: used.into_iter().map(assign::speaker_label).collect(),
 +        labeled_segments: labeled,
 +        total_segments: rows.len(),
++        engine: String::new(),
 +    })
 +}
 +
@@ -584,12 +665,22 @@ index 0000000..b4e10c2
 +    Ok(rows.into_iter().map(|(s,)| s).collect())
 +}
 +
-+/// Identify the speakers of a saved meeting.
++/// Identify the speakers of a saved meeting. `engine` None means the
++/// default of `available_engines`. The local engine uses `num_speakers`. The
++/// remote engine finds the count itself (up to 8 speakers).
++///
++/// The labels change only after the engine succeeds. On an error, the
++/// transcript and its labels stay as they were.
 +pub async fn diarize_meeting(
 +    pool: &SqlitePool,
 +    meeting_id: &str,
 +    num_speakers: Option<i32>,
++    engine: Option<DiarizationEngine>,
 +) -> Result<DiarizationSummary, String> {
++    let engine = match engine {
++        Some(e) => e,
++        None => available_engines(pool).await?.default_engine,
++    };
 +    let folder: Option<(Option<String>,)> = sqlx::query_as("SELECT folder_path FROM meetings WHERE id = ?")
 +        .bind(meeting_id)
 +        .fetch_optional(pool)
@@ -602,14 +693,29 @@ index 0000000..b4e10c2
 +    let audio = crate::audio::retranscription::find_audio_file(Path::new(&folder))
 +        .map_err(|e| e.to_string())?;
 +
-+    let turns = tokio::task::spawn_blocking(move || diarize_file(&audio, num_speakers))
-+        .await
-+        .map_err(|e| format!("The speaker identification task failed: {}", e))??;
-+    let summary = apply_speakers(pool, meeting_id, &turns)
++    let turns = match engine {
++        DiarizationEngine::Local => tokio::task::spawn_blocking(move || diarize_file(&audio, num_speakers))
++            .await
++            .map_err(|e| format!("The speaker identification task failed: {}", e))??,
++        DiarizationEngine::Remote => {
++            use crate::database::repositories::setting::SettingsRepository;
++            let saved = SettingsRepository::get_transcript_config(pool)
++                .await
++                .map_err(|e| format!("Failed to read the transcript settings: {}", e))?;
++            let remote = remote::RemoteEngine::from_settings_row(saved)?;
++            let samples = tokio::task::spawn_blocking(move || decode_file(&audio))
++                .await
++                .map_err(|e| format!("The speaker identification task failed: {}", e))??;
++            remote.diarize(&samples).await?
++        }
++    };
++    let mut summary = apply_speakers(pool, meeting_id, &turns)
 +        .await
 +        .map_err(|e| e.to_string())?;
++    summary.engine = engine.name().to_string();
 +    info!(
-+        "Speaker identification for meeting {}: {} speakers, {} of {} segments labeled",
++        "Speaker identification ({}) for meeting {}: {} speakers, {} of {} segments labeled",
++        engine.name(),
 +        meeting_id,
 +        summary.speakers.len(),
 +        summary.labeled_segments,
@@ -623,8 +729,16 @@ index 0000000..b4e10c2
 +    state: tauri::State<'_, crate::state::AppState>,
 +    meeting_id: String,
 +    num_speakers: Option<i32>,
++    engine: Option<DiarizationEngine>,
 +) -> Result<DiarizationSummary, String> {
-+    diarize_meeting(state.db_manager.pool(), &meeting_id, num_speakers).await
++    diarize_meeting(state.db_manager.pool(), &meeting_id, num_speakers, engine).await
++}
++
++#[tauri::command]
++pub async fn api_diarization_engines(
++    state: tauri::State<'_, crate::state::AppState>,
++) -> Result<DiarizationEngines, String> {
++    available_engines(state.db_manager.pool()).await
 +}
 +
 +#[tauri::command]
@@ -731,6 +845,179 @@ index 0000000..b4e10c2
 +        assert_eq!(speaker_of(&pool, "b").await.as_deref(), Some("Speaker 1"));
 +    }
 +
++    /// Truth lines "<name> <start> <end>" of the fixture.
++    fn read_truth(path: &str) -> Vec<(String, f64, f64)> {
++        std::fs::read_to_string(path)
++            .unwrap()
++            .lines()
++            .filter(|l| !l.trim().is_empty())
++            .map(|l| {
++                let f: Vec<&str> = l.split_whitespace().collect();
++                (f[0].to_string(), f[1].parse().unwrap(), f[2].parse().unwrap())
++            })
++            .collect()
++    }
++
++    /// Each true turn matches one turn within 1 s at both ends, and the
++    /// speakers alternate A B A B.
++    fn check_two_speakers(turns: &[SpeakerTurn], truth: &[(String, f64, f64)]) {
++        let distinct: std::collections::BTreeSet<i32> = turns.iter().map(|t| t.speaker).collect();
++        assert_eq!(distinct.len(), 2, "two speakers: {:?}", turns);
++        let mut matched: Vec<i32> = Vec::new();
++        for (name, start, end) in truth {
++            let t = turns
++                .iter()
++                .find(|t| (t.start - start).abs() <= 1.0 && (t.end - end).abs() <= 1.0)
++                .unwrap_or_else(|| panic!("no turn within 1 s of {} {}..{}: {:?}", name, start, end, turns));
++            matched.push(t.speaker);
++        }
++        assert_eq!(matched, vec![1, 2, 1, 2], "speakers alternate A B A B");
++    }
++
++    /// A running audiocpp_server with the diarization model, for the test
++    /// below. Killed on drop.
++    struct AudiocppServer {
++        child: std::process::Child,
++        port: u16,
++    }
++
++    impl Drop for AudiocppServer {
++        fn drop(&mut self) {
++            let _ = self.child.kill();
++            let _ = self.child.wait();
++        }
++    }
++
++    async fn start_audiocpp(server: &str, model: &str, dir: &Path) -> AudiocppServer {
++        let port = {
++            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++            l.local_addr().unwrap().port()
++        };
++        let config = serde_json::json!({
++            "host": "127.0.0.1",
++            "port": port,
++            "backend": "cpu",
++            "threads": 4,
++            "lazy_load": false,
++            "models": [{
++                "id": remote::REMOTE_MODEL,
++                "family": "nemotron_3_diar",
++                "path": model,
++                "task": "diar",
++                "mode": "offline"
++            }]
++        });
++        let config_path = dir.join("audiocpp-server.json");
++        std::fs::write(&config_path, config.to_string()).unwrap();
++        let child = std::process::Command::new(server)
++            .arg("--config")
++            .arg(&config_path)
++            .arg("--no-ui")
++            .current_dir(dir)
++            .spawn()
++            .expect("start audiocpp_server");
++        let srv = AudiocppServer { child, port };
++        let health = format!("http://127.0.0.1:{}/health", port);
++        for _ in 0..300 {
++            if let Ok(r) = reqwest::get(&health).await {
++                if r.status().is_success() {
++                    return srv;
++                }
++            }
++            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
++        }
++        panic!("audiocpp_server did not start on port {}", port);
++    }
++
++    /// Acceptance test of M5: the remote engine against a real
++    /// audiocpp_server with the 2-speaker fixture. The server path is the
++    /// route of audio.cpp itself; GoModel adds /p/audiocpp in front of it.
++    ///
++    /// The package build sets, in addition to the M3 fixture variables:
++    ///   MEETILY_DIARIZATION_TEST_AUDIOCPP        the audiocpp_server binary
++    ///   MEETILY_DIARIZATION_TEST_AUDIOCPP_MODEL  the Nemotron 3 Diarization GGUF
++    #[tokio::test]
++    async fn diarization_remote_two_speaker_fixture() {
++        let vars = (
++            std::env::var("MEETILY_DIARIZATION_TEST_WAV"),
++            std::env::var("MEETILY_DIARIZATION_TEST_TRUTH"),
++            std::env::var("MEETILY_DIARIZATION_TEST_AUDIOCPP"),
++            std::env::var("MEETILY_DIARIZATION_TEST_AUDIOCPP_MODEL"),
++        );
++        let (wav, truth, server, model) = match vars {
++            (Ok(w), Ok(t), Ok(s), Ok(m)) => (w, t, s, m),
++            _ => {
++                assert!(
++                    std::env::var("MEETILY_DIARIZATION_TEST_REQUIRED").is_err(),
++                    "the remote diarization test variables must be set"
++                );
++                eprintln!("skipped: no audiocpp_server");
++                return;
++            }
++        };
++        let truth = read_truth(&truth);
++        let dir = tempfile::tempdir().unwrap();
++        let srv = start_audiocpp(&server, &model, dir.path()).await;
++        let endpoint = format!("http://127.0.0.1:{}/v1/audio/transcriptions/details", srv.port);
++
++        let samples = decode_file(Path::new(&wav)).unwrap();
++        let engine = remote::RemoteEngine::new(&endpoint, Some("test-key".to_string()), remote::REMOTE_MODEL).unwrap();
++        let turns = engine.diarize(&samples).await.unwrap();
++        eprintln!("remote diarization turns: {:?}", turns);
++        check_two_speakers(&turns, &truth);
++
++        // An unknown model: the HTTP error reaches the user with its status.
++        let bad = remote::RemoteEngine::new(&endpoint, None, "no-such-model").unwrap();
++        let err = bad.diarize(&samples).await.unwrap_err();
++        assert!(err.contains("answered HTTP 4"), "{}", err);
++    }
++
++    /// A failed remote run leaves the labels as they were.
++    #[tokio::test]
++    async fn diarization_remote_failure_keeps_the_transcript() {
++        use crate::database::repositories::setting::SettingsRepository;
++        let pool = migrated_pool().await;
++        let dir = tempfile::tempdir().unwrap();
++        // A short WAV as the recording of the meeting.
++        let wav = crate::audio::transcription::openai_compatible_provider::encode_wav_pcm16(&vec![0.0f32; 32_000], 16_000);
++        std::fs::write(dir.path().join("audio.wav"), wav).unwrap();
++        insert_meeting(&pool, "m", &[("a", Some(0.0), Some(1.0))]).await;
++        sqlx::query("UPDATE meetings SET folder_path = ? WHERE id = 'm'")
++            .bind(dir.path().to_str().unwrap())
++            .execute(&pool)
++            .await
++            .unwrap();
++        sqlx::query("UPDATE transcripts SET speaker = 'Alice' WHERE id = 'a'")
++            .execute(&pool)
++            .await
++            .unwrap();
++
++        // No base URL: the remote engine reports that, and nothing changes.
++        let err = diarize_meeting(&pool, "m", None, Some(DiarizationEngine::Remote)).await.unwrap_err();
++        assert!(err.contains("base URL"), "{}", err);
++        assert_eq!(speaker_of(&pool, "a").await.as_deref(), Some("Alice"));
++
++        // A base URL where nothing listens: the remote engine is the default,
++        // the error names the cause, and nothing changes.
++        let port = {
++            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++            l.local_addr().unwrap().port()
++        };
++        SettingsRepository::save_transcript_config(&pool, "openaiCompatible", "fwdesktop-audio/qwen3-asr-0.6b")
++            .await
++            .unwrap();
++        SettingsRepository::save_transcript_base_url(&pool, &format!("http://127.0.0.1:{}/v1", port))
++            .await
++            .unwrap();
++        let engines = available_engines(&pool).await.unwrap();
++        assert_eq!(engines.default_engine, DiarizationEngine::Remote);
++        assert!(engines.remote_available);
++        assert_eq!(engines.remote_origin.as_deref(), Some(format!("http://127.0.0.1:{}", port).as_str()));
++        let err = diarize_meeting(&pool, "m", None, None).await.unwrap_err();
++        assert!(err.contains("is not reachable"), "{}", err);
++        assert_eq!(speaker_of(&pool, "a").await.as_deref(), Some("Alice"));
++    }
++
 +    /// Acceptance test of M3: a recording with two speakers gives two
 +    /// distinct labels, with turn boundaries within 1 s of the truth.
 +    ///
@@ -804,8 +1091,382 @@ index 0000000..b4e10c2
 +        assert_eq!(speaker_of(&pool, &truth[3].0).await, b);
 +    }
 +}
+diff --git a/frontend/src-tauri/src/diarization/remote.rs b/frontend/src-tauri/src/diarization/remote.rs
+new file mode 100644
+index 0000000..7226a9d
+--- /dev/null
++++ b/frontend/src-tauri/src/diarization/remote.rs
+@@ -0,0 +1,368 @@
++// diarization/remote.rs
++//
++// nixos-transcription patch 0002: the remote speaker diarization engine.
++// It sends the saved recording to audio.cpp through the passthrough route of
++// GoModel and reads the speaker turns. Our own code, MIT; nothing from
++// Meetily Pro.
++//
++// The route: POST <origin>/p/audiocpp/audio/transcriptions/details, as a
++// multipart form with `file` (16 kHz mono 16-bit WAV) and `model`. The
++// origin and the key are the base URL and the key of the transcription
++// provider `openaiCompatible` (patch 0001). A trailing /v1 of the base URL
++// is removed, because the passthrough route is not under /v1.
++//
++// The response has `sample_rate` and `speaker_turns`, each with
++// `start_sample`, `end_sample` and `speaker_id`. Its `text` is empty: the
++// transcript text comes from the transcription provider. audio.cpp splits
++// one turn into many short segments at the pauses, so consecutive segments
++// of one speaker with a gap of at most 1 s become one turn.
++
++use super::assign::{renumber, SpeakerTurn};
++use crate::audio::transcription::openai_compatible_provider::encode_wav_pcm16;
++use log::info;
++use std::time::Duration;
++
++/// The model id of the diarization model on audio.cpp (nixos-deploy,
++/// ai/services/audiocpp.nix).
++pub const REMOTE_MODEL: &str = "nemotron-3-diar";
++
++/// The passthrough path of the details route on GoModel.
++pub const DETAILS_PATH: &str = "/p/audiocpp/audio/transcriptions/details";
++
++/// The largest request body that GoModel accepts: its hard maximum
++/// (MaxBodySizeLimit of GoModel v0.2.5), which the gomodel host sets. That is
++/// about 54 minutes of 16 kHz mono 16-bit WAV.
++pub const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
++
++/// Consecutive segments of one speaker with a gap of at most this many
++/// seconds become one turn.
++pub const JOIN_GAP_SECONDS: f64 = 1.0;
++
++const SAMPLE_RATE: u32 = 16_000;
++// audio.cpp on the CPU needs several minutes for 1 hour of audio. 900 s is
++// also the read timeout of nginx and GoModel on that route.
++const REQUEST_TIMEOUT: Duration = Duration::from_secs(900);
++const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
++const MAX_ERROR_BODY_CHARS: usize = 300;
++// The size of a multipart form in addition to the WAV file.
++const FORM_OVERHEAD_BYTES: usize = 1024;
++
++/// The details endpoint for a base URL of the `openaiCompatible` provider,
++/// for example `https://gomodel.example/v1` gives
++/// `https://gomodel.example/p/audiocpp/audio/transcriptions/details`.
++pub fn details_endpoint(base_url: &str) -> Result<String, String> {
++    let base = base_url.trim().trim_end_matches('/');
++    if base.is_empty() {
++        return Err(
++            "Remote speaker identification needs the base URL of the OpenAI-compatible transcription provider. Set it in the transcription settings."
++                .to_string(),
++        );
++    }
++    if !(base.starts_with("http://") || base.starts_with("https://")) {
++        return Err(format!(
++            "The transcription base URL must start with http:// or https:// (got '{}')",
++            base
++        ));
++    }
++    let origin = base.strip_suffix("/v1").unwrap_or(base).trim_end_matches('/');
++    Ok(format!("{}{}", origin, DETAILS_PATH))
++}
++
++/// The message for a recording that is too large for one request.
++fn too_large_message(bytes: usize, max: usize) -> String {
++    let minutes = |b: usize| b as f64 / (SAMPLE_RATE as f64 * 2.0) / 60.0;
++    format!(
++        "The recording is too long for remote speaker identification: {:.0} minutes ({:.0} MiB). \
++         GoModel accepts at most {:.0} MiB in one request, about {:.0} minutes. \
++         Use the local engine for this meeting.",
++        minutes(bytes),
++        bytes as f64 / 1_048_576.0,
++        max as f64 / 1_048_576.0,
++        minutes(max)
++    )
++}
++
++fn truncate_chars(s: &str, max: usize) -> String {
++    let mut out: String = s.chars().take(max).collect();
++    if s.chars().count() > max {
++        out.push('…');
++    }
++    out
++}
++
++#[derive(serde::Deserialize)]
++struct RawTurn {
++    start_sample: i64,
++    end_sample: i64,
++    speaker_id: String,
++}
++
++#[derive(serde::Deserialize)]
++struct DetailsResponse {
++    #[serde(default)]
++    sample_rate: Option<u32>,
++    #[serde(default)]
++    speaker_turns: Option<Vec<RawTurn>>,
++}
++
++/// Parse a details response into joined turns, numbered from 1 in order of
++/// first appearance.
++pub fn parse_turns(body: &str) -> Result<Vec<SpeakerTurn>, String> {
++    let resp: DetailsResponse = serde_json::from_str(body).map_err(|e| {
++        format!(
++            "The speaker identification response is not valid JSON: {} ({})",
++            e,
++            truncate_chars(body, MAX_ERROR_BODY_CHARS)
++        )
++    })?;
++    let raw = resp.speaker_turns.ok_or_else(|| {
++        format!(
++            "The speaker identification response has no speaker_turns. Is the model {} a diarization model? ({})",
++            REMOTE_MODEL,
++            truncate_chars(body, MAX_ERROR_BODY_CHARS)
++        )
++    })?;
++    let sr = resp.sample_rate.filter(|&r| r > 0).unwrap_or(SAMPLE_RATE) as f64;
++
++    // Engine ids (strings) to numbers, in order of appearance in the response.
++    let mut ids: Vec<String> = Vec::new();
++    let mut turns: Vec<SpeakerTurn> = raw
++        .into_iter()
++        .filter(|t| t.end_sample > t.start_sample)
++        .map(|t| {
++            let n = match ids.iter().position(|i| *i == t.speaker_id) {
++                Some(i) => i as i32,
++                None => {
++                    ids.push(t.speaker_id.clone());
++                    ids.len() as i32 - 1
++                }
++            };
++            SpeakerTurn {
++                start: t.start_sample as f64 / sr,
++                end: t.end_sample as f64 / sr,
++                speaker: n,
++            }
++        })
++        .collect();
++    turns.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
++    Ok(renumber(&join_turns(&turns, JOIN_GAP_SECONDS)))
++}
++
++/// Join consecutive turns of one speaker with a gap of at most `max_gap`
++/// seconds. `turns` must be sorted by start.
++pub fn join_turns(turns: &[SpeakerTurn], max_gap: f64) -> Vec<SpeakerTurn> {
++    let mut out: Vec<SpeakerTurn> = Vec::new();
++    for t in turns {
++        match out.last_mut() {
++            Some(last) if last.speaker == t.speaker && t.start - last.end <= max_gap => {
++                last.end = last.end.max(t.end);
++            }
++            _ => out.push(*t),
++        }
++    }
++    out
++}
++
++pub struct RemoteEngine {
++    client: reqwest::Client,
++    endpoint: String,
++    api_key: Option<String>,
++    model: String,
++    max_upload_bytes: usize,
++}
++
++impl RemoteEngine {
++    /// `endpoint` is the full URL of the details route.
++    pub fn new(endpoint: &str, api_key: Option<String>, model: &str) -> Result<Self, String> {
++        let client = reqwest::Client::builder()
++            .connect_timeout(CONNECT_TIMEOUT)
++            .timeout(REQUEST_TIMEOUT)
++            .build()
++            .map_err(|e| format!("Failed to create the HTTP client: {}", e))?;
++        Ok(Self {
++            client,
++            endpoint: endpoint.to_string(),
++            api_key: api_key.filter(|k| !k.trim().is_empty()),
++            model: model.to_string(),
++            max_upload_bytes: MAX_UPLOAD_BYTES,
++        })
++    }
++
++    /// The engine for the saved `openaiCompatible` settings.
++    pub fn from_settings_row(saved: Option<crate::database::models::TranscriptSetting>) -> Result<Self, String> {
++        let (base_url, api_key) = match saved {
++            Some(row) => (row.openai_compatible_base_url, row.openai_compatible_api_key),
++            None => (None, None),
++        };
++        let endpoint = details_endpoint(base_url.as_deref().unwrap_or(""))?;
++        Self::new(&endpoint, api_key, REMOTE_MODEL)
++    }
++
++    /// For tests: a lower upload limit.
++    pub fn with_max_upload_bytes(mut self, max: usize) -> Self {
++        self.max_upload_bytes = max;
++        self
++    }
++
++    pub fn endpoint(&self) -> &str {
++        &self.endpoint
++    }
++
++    /// Diarize 16 kHz mono samples. Returns joined turns, numbered from 1.
++    /// On an error, nothing changes: the caller writes speakers only after a
++    /// success.
++    pub async fn diarize(&self, samples: &[f32]) -> Result<Vec<SpeakerTurn>, String> {
++        let wav_bytes = 44 + samples.len() * 2;
++        if wav_bytes + FORM_OVERHEAD_BYTES > self.max_upload_bytes {
++            return Err(too_large_message(wav_bytes, self.max_upload_bytes));
++        }
++        let wav = encode_wav_pcm16(samples, SAMPLE_RATE);
++        let file_part = reqwest::multipart::Part::bytes(wav)
++            .file_name("audio.wav")
++            .mime_str("audio/wav")
++            .map_err(|e| e.to_string())?;
++        let form = reqwest::multipart::Form::new()
++            .part("file", file_part)
++            .text("model", self.model.clone());
++        let mut req = self.client.post(&self.endpoint).multipart(form);
++        if let Some(key) = &self.api_key {
++            req = req.bearer_auth(key);
++        }
++        let origin = crate::utils::url_origin_for_log(&self.endpoint);
++        info!(
++            "Remote speaker identification: {:.1} s of audio to {} (model {})",
++            samples.len() as f64 / SAMPLE_RATE as f64,
++            origin,
++            self.model
++        );
++        let resp = req.send().await.map_err(|e| {
++            if e.is_timeout() {
++                format!("GoModel at {} did not answer in time: {}", origin, e)
++            } else {
++                format!("GoModel at {} is not reachable: {}", origin, e)
++            }
++        })?;
++        let status = resp.status();
++        let body = resp
++            .text()
++            .await
++            .map_err(|e| format!("Failed to read the answer of GoModel at {}: {}", origin, e))?;
++        if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
++            return Err(too_large_message(wav_bytes, self.max_upload_bytes));
++        }
++        if !status.is_success() {
++            return Err(format!(
++                "GoModel at {} answered HTTP {}: {}",
++                origin,
++                status.as_u16(),
++                truncate_chars(body.trim(), MAX_ERROR_BODY_CHARS)
++            ));
++        }
++        parse_turns(&body)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn diarization_remote_details_endpoint() {
++        assert_eq!(
++            details_endpoint(" https://gomodel.example/v1/ ").unwrap(),
++            "https://gomodel.example/p/audiocpp/audio/transcriptions/details"
++        );
++        assert_eq!(
++            details_endpoint("http://127.0.0.1:8080").unwrap(),
++            "http://127.0.0.1:8080/p/audiocpp/audio/transcriptions/details"
++        );
++        assert_eq!(
++            details_endpoint("https://h.example/prefix/v1").unwrap(),
++            "https://h.example/prefix/p/audiocpp/audio/transcriptions/details"
++        );
++        assert!(details_endpoint("").is_err());
++        assert!(details_endpoint("gomodel.example/v1").is_err());
++    }
++
++    fn seg(start: i64, end: i64, id: &str) -> String {
++        format!(r#"{{"start_sample":{},"end_sample":{},"speaker_id":"{}"}}"#, start, end, id)
++    }
++
++    #[test]
++    fn diarization_remote_parse_joins_segments() {
++        // As audio.cpp answers: one turn in several segments with short gaps.
++        let segs = [
++            seg(0, 20960, "speaker_0"),
++            seg(28000, 70720, "speaker_0"),
++            seg(76320, 154560, "speaker_0"),
++            seg(173600, 180320, "speaker_1"),
++            seg(188160, 336480, "speaker_1"),
++            seg(352000, 375360, "speaker_0"),
++            // A gap of 2 s: a new turn of the same speaker.
++            seg(407360, 420000, "speaker_0"),
++        ];
++        let body = format!(r#"{{"text":"","sample_rate":16000,"speaker_turns":[{}]}}"#, segs.join(","));
++        let turns = parse_turns(&body).unwrap();
++        let got: Vec<(f64, f64, i32)> = turns.iter().map(|t| (t.start, t.end, t.speaker)).collect();
++        assert_eq!(
++            got,
++            vec![
++                (0.0, 154560.0 / 16000.0, 1),
++                (173600.0 / 16000.0, 336480.0 / 16000.0, 2),
++                (352000.0 / 16000.0, 375360.0 / 16000.0, 1),
++                (407360.0 / 16000.0, 420000.0 / 16000.0, 1),
++            ]
++        );
++    }
++
++    #[test]
++    fn diarization_remote_parse_numbers_by_first_appearance() {
++        // The engine id of the first speaker is not speaker_0.
++        let body = format!(
++            r#"{{"sample_rate":16000,"speaker_turns":[{},{}]}}"#,
++            seg(48000, 64000, "speaker_0"),
++            seg(0, 16000, "speaker_3")
++        );
++        let turns = parse_turns(&body).unwrap();
++        assert_eq!(turns[0].speaker, 1);
++        assert_eq!(turns[0].start, 0.0);
++        assert_eq!(turns[1].speaker, 2);
++    }
++
++    #[test]
++    fn diarization_remote_parse_errors() {
++        assert!(parse_turns("not json").unwrap_err().contains("not valid JSON"));
++        assert!(parse_turns(r#"{"text":"hello"}"#).unwrap_err().contains("no speaker_turns"));
++        assert_eq!(parse_turns(r#"{"speaker_turns":[]}"#).unwrap(), vec![]);
++    }
++
++    #[tokio::test]
++    async fn diarization_remote_too_large_sends_nothing() {
++        // Port 9 (discard) is closed in the build sandbox. The size check
++        // comes first, so the error is the size, not the connection.
++        let engine = RemoteEngine::new("http://127.0.0.1:9/p/audiocpp/audio/transcriptions/details", None, REMOTE_MODEL)
++            .unwrap()
++            .with_max_upload_bytes(64 * 1024);
++        let samples = vec![0.0f32; 16_000 * 3];
++        let err = engine.diarize(&samples).await.unwrap_err();
++        assert!(err.contains("too long"), "{}", err);
++        assert!(err.contains("Use the local engine"), "{}", err);
++    }
++
++    #[tokio::test]
++    async fn diarization_remote_unreachable() {
++        // Bind a port, then free it: nothing listens there.
++        let port = {
++            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++            l.local_addr().unwrap().port()
++        };
++        let engine = RemoteEngine::new(
++            &format!("http://127.0.0.1:{}/p/audiocpp/audio/transcriptions/details", port),
++            Some("k".to_string()),
++            REMOTE_MODEL,
++        )
++        .unwrap();
++        let err = engine.diarize(&vec![0.0f32; 16_000]).await.unwrap_err();
++        assert!(err.contains("is not reachable"), "{}", err);
++    }
++}
 diff --git a/frontend/src-tauri/src/lib.rs b/frontend/src-tauri/src/lib.rs
-index 43df0ef..bbb0252 100644
+index 43df0ef..23de3f2 100644
 --- a/frontend/src-tauri/src/lib.rs
 +++ b/frontend/src-tauri/src/lib.rs
 @@ -42,6 +42,8 @@ pub mod audio;
@@ -817,7 +1478,7 @@ index 43df0ef..bbb0252 100644
  pub mod doodle;
  pub mod notifications;
  pub mod ollama;
-@@ -945,6 +947,10 @@ pub fn run() {
+@@ -945,6 +947,11 @@ pub fn run() {
              audio::retranscription::start_retranscription_command,
              audio::retranscription::cancel_retranscription_command,
              audio::retranscription::is_retranscription_in_progress_command,
@@ -825,17 +1486,19 @@ index 43df0ef..bbb0252 100644
 +            diarization::api_diarize_meeting,
 +            diarization::api_rename_speaker,
 +            diarization::api_get_meeting_speakers,
++            diarization::api_diarization_engines,
              // Import audio commands
              audio::import::select_and_validate_audio_command,
              audio::import::validate_audio_file_command,
 diff --git a/frontend/src/components/MeetingDetails/SpeakersDialog.tsx b/frontend/src/components/MeetingDetails/SpeakersDialog.tsx
 new file mode 100644
-index 0000000..cff6833
+index 0000000..6b939ac
 --- /dev/null
 +++ b/frontend/src/components/MeetingDetails/SpeakersDialog.tsx
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,241 @@
 +// nixos-transcription patch 0002: identify and rename the speakers of a
-+// meeting. The pass runs locally with sherpa-onnx on the saved recording.
++// meeting. The pass runs on the saved recording, either remote (audio.cpp
++// through GoModel) or local (sherpa-onnx).
 +import React, { useCallback, useEffect, useState } from 'react';
 +import { Loader2, Users } from 'lucide-react';
 +import {
@@ -852,10 +1515,20 @@ index 0000000..cff6833
 +import { invoke } from '@tauri-apps/api/core';
 +import { toast } from 'sonner';
 +
++type DiarizationEngine = 'remote' | 'local';
++
 +interface DiarizationSummary {
 +  speakers: string[];
 +  labeled_segments: number;
 +  total_segments: number;
++  engine: DiarizationEngine;
++}
++
++interface DiarizationEngines {
++  default_engine: DiarizationEngine;
++  remote_available: boolean;
++  remote_origin: string | null;
++  local_available: boolean;
 +}
 +
 +interface SpeakersDialogProps {
@@ -871,6 +1544,9 @@ index 0000000..cff6833
 +  const [numSpeakers, setNumSpeakers] = useState<string>('');
 +  const [running, setRunning] = useState(false);
 +  const [saving, setSaving] = useState(false);
++  const [engines, setEngines] = useState<DiarizationEngines | null>(null);
++  const [engine, setEngine] = useState<DiarizationEngine>('remote');
++  const [lastError, setLastError] = useState<string | null>(null);
 +
 +  const loadSpeakers = useCallback(async () => {
 +    try {
@@ -885,6 +1561,13 @@ index 0000000..cff6833
 +  useEffect(() => {
 +    if (open) {
 +      loadSpeakers();
++      setLastError(null);
++      invoke<DiarizationEngines>('api_diarization_engines')
++        .then((e) => {
++          setEngines(e);
++          setEngine(e.default_engine);
++        })
++        .catch((error) => console.error('Failed to read the speaker engines:', error));
 +    }
 +  }, [open, loadSpeakers]);
 +
@@ -893,10 +1576,12 @@ index 0000000..cff6833
 +
 +  const identify = async () => {
 +    setRunning(true);
++    setLastError(null);
 +    try {
 +      const summary = await invoke<DiarizationSummary>('api_diarize_meeting', {
 +        meetingId,
-+        numSpeakers: parsedCount,
++        numSpeakers: engine === 'local' ? parsedCount : null,
++        engine,
 +      });
 +      toast.success(`Found ${summary.speakers.length} speaker(s)`, {
 +        description: `${summary.labeled_segments} of ${summary.total_segments} segments have a speaker.`,
@@ -905,6 +1590,8 @@ index 0000000..cff6833
 +      await onChanged?.();
 +    } catch (error) {
 +      console.error('Speaker identification failed:', error);
++      // The transcript and the old speaker names stay as they were.
++      setLastError(String(error));
 +      toast.error('Speaker identification failed', { description: String(error) });
 +    } finally {
 +      setRunning(false);
@@ -942,12 +1629,50 @@ index 0000000..cff6833
 +            Speakers
 +          </DialogTitle>
 +          <DialogDescription>
-+            Find who spoke when in the saved recording. This runs on this computer. A new run
-+            replaces the speaker names of this meeting.
++            Find who spoke when in the saved recording. A new run replaces the speaker names of
++            this meeting.
 +          </DialogDescription>
 +        </DialogHeader>
 +
 +        <div className="space-y-3">
++          <div>
++            <Label className="block text-sm font-medium text-gray-700 mb-1">Engine</Label>
++            <div className="space-y-1">
++              <label className="flex items-start gap-2 text-sm">
++                <input
++                  type="radio"
++                  name="diarization-engine"
++                  checked={engine === 'remote'}
++                  onChange={() => setEngine('remote')}
++                  disabled={running || !engines?.remote_available}
++                />
++                <span>
++                  GoModel (audio.cpp)
++                  <span className="block text-xs text-gray-500">
++                    {engines?.remote_available
++                      ? `The recording goes to ${engines.remote_origin}. At most about 54 minutes.`
++                      : 'Set the base URL of the OpenAI-compatible transcription provider first.'}
++                  </span>
++                </span>
++              </label>
++              <label className="flex items-start gap-2 text-sm">
++                <input
++                  type="radio"
++                  name="diarization-engine"
++                  checked={engine === 'local'}
++                  onChange={() => setEngine('local')}
++                  disabled={running || !engines?.local_available}
++                />
++                <span>
++                  This computer (sherpa-onnx)
++                  <span className="block text-xs text-gray-500">
++                    Offline. No length limit.
++                  </span>
++                </span>
++              </label>
++            </div>
++          </div>
++          {engine === 'local' && (
 +          <div>
 +            <Label className="block text-sm font-medium text-gray-700 mb-1">
 +              Number of speakers (empty: automatic)
@@ -964,10 +1689,20 @@ index 0000000..cff6833
 +              number of speakers, type it here.
 +            </p>
 +          </div>
-+          <Button onClick={identify} disabled={running || !countIsValid} className="w-full">
++          )}
++          <Button
++            onClick={identify}
++            disabled={running || (engine === 'local' && !countIsValid)}
++            className="w-full"
++          >
 +            {running ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Users className="mr-2 h-4 w-4" />}
 +            {running ? 'Identifying speakers...' : 'Identify speakers'}
 +          </Button>
++          {lastError && (
++            <p className="text-xs text-red-600 break-words" role="alert">
++              {lastError} The transcript did not change.
++            </p>
++          )}
 +
 +          {speakers.length > 0 && (
 +            <div className="space-y-2 pt-2 border-t border-gray-200">
