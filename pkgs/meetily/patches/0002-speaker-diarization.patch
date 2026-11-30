@@ -424,10 +424,10 @@ index 0000000..bb68e78
 +}
 diff --git a/frontend/src-tauri/src/diarization/mod.rs b/frontend/src-tauri/src/diarization/mod.rs
 new file mode 100644
-index 0000000..9e16b46
+index 0000000..2997cdd
 --- /dev/null
 +++ b/frontend/src-tauri/src/diarization/mod.rs
-@@ -0,0 +1,663 @@
+@@ -0,0 +1,665 @@
 +// diarization/mod.rs
 +//
 +// nixos-transcription patch 0002: speaker diarization after the recording.
@@ -966,10 +966,12 @@ index 0000000..9e16b46
 +        eprintln!("remote diarization turns: {:?}", turns);
 +        check_two_speakers(&turns, &truth);
 +
-+        // An unknown model: the HTTP error reaches the user with its status.
++        // An unknown model: the HTTP error reaches the user with its status
++        // and the message of the server. audio.cpp answers 500 here.
 +        let bad = remote::RemoteEngine::new(&endpoint, None, "no-such-model").unwrap();
 +        let err = bad.diarize(&samples).await.unwrap_err();
-+        assert!(err.contains("answered HTTP 4"), "{}", err);
++        assert!(err.contains("answered HTTP 500"), "{}", err);
++        assert!(err.contains("unknown model id: no-such-model"), "{}", err);
 +    }
 +
 +    /// A failed remote run leaves the labels as they were.
