@@ -3,6 +3,7 @@
   stdenv,
   rustPlatform,
   fetchFromGitHub,
+  runCommand,
   fetchPnpmDeps,
   nodejs,
   pnpm_10,
@@ -24,6 +25,7 @@
   onnxruntime,
   openssl,
   source-sans,
+  sqlite,
   webkitgtk_4_1,
 }:
 
@@ -35,14 +37,77 @@ rustPlatform.buildRustPackage (finalAttrs: {
   pname = "meetily";
   version = "0.5.0";
 
-  src = fetchFromGitHub {
-    owner = "Zackriya-Solutions";
-    repo = "meetily";
-    tag = "v${finalAttrs.version}";
-    hash = "sha256-+KXjH/+xiyLNrHoB30nNp0UMrfeHNTH4mBRHPXMIohk=";
-  };
+  # The relay builder cannot fetch git repositories from GitHub (fetchgit
+  # hangs), but GitHub tarballs work. So fetch the three Cargo git
+  # dependencies as tarballs and turn them into path dependencies.
+  src =
+    let
+      upstream = fetchFromGitHub {
+        owner = "Zackriya-Solutions";
+        repo = "meetily";
+        tag = "v${finalAttrs.version}";
+        hash = "sha256-+KXjH/+xiyLNrHoB30nNp0UMrfeHNTH4mBRHPXMIohk=";
+      };
+      cidre = fetchFromGitHub {
+        owner = "yury";
+        repo = "cidre";
+        rev = "a9587fa1d4ff6f0d5d082849ae7c62880fd739f7";
+        hash = "sha256-6bXfAbR1E5u3+fZl5XzuRHHSZLpGR8mHJcX1fq14Dwk=";
+      };
+      silero-rs = fetchFromGitHub {
+        owner = "emotechlab";
+        repo = "silero-rs";
+        rev = "26a646003cd8532ae2dde424ccdab1b6cdf5d7b0";
+        hash = "sha256-1d9xXvvvgPOZ5FZsZYvvWVlfgCsDZmIKNxFZBuxc5Fo=";
+      };
+      ffmpeg-sidecar = fetchFromGitHub {
+        owner = "nathanbabcock";
+        repo = "ffmpeg-sidecar";
+        rev = "b0f48a514235d1278d860f4a0af66aa9d6e1618d";
+        hash = "sha256-/fYkQTCAogaDfJbspQEpkVTux/yJlpSnTnS/xmYNUmE=";
+      };
+    in
+    runCommand "meetily-${finalAttrs.version}-source" { } ''
+      cp -r ${upstream} $out
+      chmod -R u+w $out
+      mkdir $out/nix-vendor
+      cp -r ${cidre} $out/nix-vendor/cidre
+      cp -r ${silero-rs} $out/nix-vendor/silero-rs
+      cp -r ${ffmpeg-sidecar} $out/nix-vendor/ffmpeg-sidecar
+      chmod -R u+w $out/nix-vendor
+      cd $out
 
-  cargoHash = lib.fakeHash;
+      # Path packages have no source line in Cargo.lock.
+      sed -i -E '/^source = "git\+https:\/\/github.com\/(yury\/cidre|emotechlab\/silero-rs|nathanbabcock\/ffmpeg-sidecar)[?#]/d' Cargo.lock
+      if grep -q '^source = "git+' Cargo.lock; then
+        echo "Cargo.lock still has a git source:" >&2
+        grep '^source = "git+' Cargo.lock >&2
+        exit 1
+      fi
+      if ! cmp -s ${./Cargo.lock} Cargo.lock; then
+        echo "pkgs/meetily/Cargo.lock differs from the rewritten upstream Cargo.lock" >&2
+        exit 1
+      fi
+
+      substituteInPlace Cargo.toml --replace-fail '    "llama-helper"
+      ]' '    "llama-helper"
+      ]
+      exclude = [ "nix-vendor" ]'
+
+      substituteInPlace frontend/src-tauri/Cargo.toml \
+        --replace-fail 'silero_rs = { git = "https://github.com/emotechlab/silero-rs", rev = "26a6460", package = "silero" }' \
+                       'silero_rs = { path = "../../nix-vendor/silero-rs", package = "silero" }' \
+        --replace-fail 'ffmpeg-sidecar = { git = "https://github.com/nathanbabcock/ffmpeg-sidecar", branch = "main" }' \
+                       'ffmpeg-sidecar = { path = "../../nix-vendor/ffmpeg-sidecar" }' \
+        --replace-fail 'cidre = { git = "https://github.com/yury/cidre", rev = "a9587fa", features = ["av"] }' \
+                       'cidre = { path = "../../nix-vendor/cidre/cidre", features = ["av"] }'
+    '';
+
+  # fetchCargoVendor fails on the relay builder (its TLS proxy CA is not
+  # accepted by Python). importCargoLock uses fetchurl with the checksums in
+  # Cargo.lock. This is the upstream lock with the three git sources removed;
+  # the src derivation checks that the two files stay equal.
+  cargoLock.lockFile = ./Cargo.lock;
 
   pnpmDeps = fetchPnpmDeps {
     inherit (finalAttrs) pname version src;
@@ -84,6 +149,14 @@ rustPlatform.buildRustPackage (finalAttrs: {
 " "" \
       --replace-fail "  weight: ['400', '500', '600', '700'],
 " ""
+
+    # Tauri resolves the resource directory to /usr/lib/meetily on Linux,
+    # which does not exist on NixOS. Only 2 of the 6 summary templates are
+    # compiled into the binary, so read MEETILY_TEMPLATES_DIR first. The
+    # wrapper sets it to the templates in this package.
+    substituteInPlace frontend/src-tauri/src/lib.rs \
+      --replace-fail 'let templates_dir = resource_path.join("templates");' \
+                     'let templates_dir = std::env::var_os("MEETILY_TEMPLATES_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| resource_path.join("templates"));'
   '';
 
   nativeBuildInputs = [
@@ -109,6 +182,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     librsvg
     onnxruntime
     openssl
+    sqlite
     webkitgtk_4_1
   ];
 
@@ -156,6 +230,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     makeWrapper $out/libexec/meetily/meetily $out/bin/meetily \
       "''${gappsWrapperArgs[@]}" \
       --set MEETILY_LLAMA_HELPER $out/libexec/meetily/llama-helper \
+      --set MEETILY_TEMPLATES_DIR $out/lib/meetily/templates \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ libayatana-appindicator ]}
   '';
 

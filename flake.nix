@@ -20,6 +20,10 @@
       };
 
       checks.${system} = {
+        hm-module-eval = pkgs.callPackage ./checks/hm-module-eval.nix {
+          module = self.homeManagerModules.meetily;
+          meetily = self.packages.${system}.meetily;
+        };
         meetily-starts = pkgs.callPackage ./checks/meetily-starts.nix {
           meetily = self.packages.${system}.meetily;
         };

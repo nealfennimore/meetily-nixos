@@ -49,6 +49,8 @@ Changes against upstream:
 - The `ort` crate downloads a prebuilt ONNX Runtime. The package links `onnxruntime` from nixpkgs (`ORT_STRATEGY=system`).
 - The app and its two sidecars (`ffmpeg`, `llama-helper`) are in `libexec/meetily/`. Only the wrapper is in `bin/`. Thus `ffmpeg` does not collide with an `ffmpeg` in the user profile. Meetily looks for its sidecars next to its own executable.
 - The build uses the upstream default features (CPU only). Upstream release builds add `openblas`.
+- Tauri resolves the resource directory to `/usr/lib/meetily` on Linux, and that path does not exist on NixOS. Only 2 of the 6 summary templates are compiled into the binary. A patch makes the app read `MEETILY_TEMPLATES_DIR` first, and the wrapper sets it to `lib/meetily/templates` in the package. The start check fails if the template directory from the app log does not hold all 6 templates.
+- The relay builder cannot fetch git repositories from GitHub, and its TLS proxy CA fails the Python check in `fetchCargoVendor`. Thus the `src` derivation takes the three Cargo git dependencies (`cidre`, `silero-rs`, `ffmpeg-sidecar`) from GitHub tarballs as path dependencies. `importCargoLock` with `pkgs/meetily/Cargo.lock` fetches the crates. That file is the upstream `Cargo.lock` without the three git sources, and the `src` derivation fails if the two files differ.
 
 ## Where Meetily stores data
 
