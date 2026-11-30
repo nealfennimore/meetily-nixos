@@ -52,6 +52,26 @@ Changes against upstream:
 - Tauri resolves the resource directory to `/usr/lib/meetily` on Linux, and that path does not exist on NixOS. Only 2 of the 6 summary templates are compiled into the binary. A patch makes the app read `MEETILY_TEMPLATES_DIR` first, and the wrapper sets it to `lib/meetily/templates` in the package. The start check fails if the template directory from the app log does not hold all 6 templates.
 - The relay builder cannot fetch git repositories from GitHub, and its TLS proxy CA fails the Python check in `fetchCargoVendor`. Thus the `src` derivation takes the three Cargo git dependencies (`cidre`, `silero-rs`, `ffmpeg-sidecar`) from GitHub tarballs as path dependencies. `importCargoLock` with `pkgs/meetily/Cargo.lock` fetches the crates. That file is the upstream `Cargo.lock` without the three git sources, and the `src` derivation fails if the two files differ.
 
+## Patches
+
+The patches are in `pkgs/meetily/patches/`, and `package.nix` applies them in the order of the `patches` list. The first lines of each patch file tell what it changes.
+
+| Patch | Task | Change |
+|---|---|---|
+| `0001-openai-compatible-transcription.patch` | M4 | The transcription provider `openaiCompatible` (see "Transcription and summary providers") |
+
+The build runs only the tests of the patches: `checkFlags = [ "openai_compatible" ]` selects the tests whose names contain that text. Most upstream tests need audio devices or model files.
+
+To refresh a patch for a new upstream version:
+
+1. Get the new upstream tag in a git checkout, and make a branch from it.
+2. Apply the patch with `git apply --3way pkgs/meetily/patches/0001-openai-compatible-transcription.patch`.
+3. If a part of the patch does not apply, fix that part by hand. The parts are listed in the first lines of the patch.
+4. Keep the first lines of the old patch, and change the base version in them.
+5. Write the new patch with `git add -N . && git diff`, after the first lines.
+6. Make sure that the migration file name sorts after each upstream migration. If an upstream migration sorts after it, rename the patch migration to a later date.
+7. Build the package. The build runs the patch tests.
+
 ## Where Meetily stores data
 
 Meetily uses the Tauri app data directory for the identifier `com.meetily.ai`.
@@ -76,7 +96,33 @@ Meetily downloads its models when you select them in the UI. The package contain
 
 Read this before you connect Meetily to GoModel.
 
-**Transcription is local only.** In the v0.5.0 community source, the recording path accepts only the `localWhisper` and `parakeet` providers (`frontend/src-tauri/src/audio/transcription/engine.rs`). Any other provider gives the error "Provider '…' is not supported for local transcription". The source contains no call to an `/audio/transcriptions` endpoint. The `deepgram`, `groq`, `openai`, and `elevenLabs` names are only API key columns in the `transcript_settings` table. Thus Meetily cannot send audio to GoModel without a patch.
+**Upstream transcription is local only.** In the v0.5.0 community source, the recording path accepts only the `localWhisper` and `parakeet` providers (`frontend/src-tauri/src/audio/transcription/engine.rs`). The source contains no call to an `/audio/transcriptions` endpoint. The `deepgram`, `groq`, `openai`, and `elevenLabs` names are only API key columns in the `transcript_settings` table.
+
+**This package adds a remote provider.** Patch `0001` adds the transcription provider `openaiCompatible`. It sends each speech chunk to `<base URL>/audio/transcriptions` on an OpenAI-compatible server, for example GoModel. The audio leaves the computer.
+
+The request for each chunk:
+
+- `POST <base URL>/audio/transcriptions`, as `multipart/form-data`.
+- Field `file`: the chunk as a 16 kHz mono 16-bit PCM WAV file (`audio.wav`).
+- Field `model`: the model from the settings.
+- Field `response_format`: `json`.
+- Field `language`: the language preference. The field is not sent if the preference is `auto`.
+- Header `Authorization: Bearer <key>`, if a key is set.
+
+The response must be JSON with a `text` field.
+
+To use GoModel for transcription:
+
+1. Open Settings, then the transcription model.
+2. Select "OpenAI-compatible endpoint".
+3. Enter the base URL with the API version, for example `https://gomodel.example/v1`.
+4. Enter the model, for example `fwdesktop-audio/qwen3-asr-0.6b`.
+5. If the server needs a key, enter the API key.
+6. Click "Use this provider".
+
+The settings are in the `transcript_settings` table of `meeting_minutes.sqlite`: the `model` column and the new columns `openaiCompatibleBaseUrl` and `openaiCompatibleApiKey`. The key is in the same table as the other transcription API keys. Do not put the key in a Nix file. The Nix store is readable by all users. The app log shows only the origin of the base URL and whether a key is set.
+
+If a request fails, the recording continues and Meetily saves the audio. The app shows the error, and that chunk has no transcript. Retranscription and audio import can also use the remote model. If a request fails during retranscription, the job stops and the old transcript does not change.
 
 **Summaries can use GoModel.** The summary provider `custom-openai` sends chat completions to an OpenAI-compatible endpoint. The community code does not check a license for it. Its configuration is a JSON value in the `settings.customOpenAIConfig` column of `meeting_minutes.sqlite`:
 
@@ -106,3 +152,4 @@ The upstream `.deb` declares `libvulkan1`, `libpulse0`, and `libasound2`. This p
 - M1: Nix package and home-manager module for Meetily v0.5.0.
 - M2: Enable Meetily on fw16 and connect it to GoModel.
 - M3: Speaker diarization patch.
+- M4: OpenAI-compatible transcription provider patch (patch `0001`).
