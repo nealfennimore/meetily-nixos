@@ -120,6 +120,14 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   buildAndTestSubdir = "frontend/src-tauri";
 
+  # Patches of this repository. Each patch says in its first lines what it
+  # changes. To refresh a patch for a new upstream version, see the README.
+  patches = [
+    # A transcription provider 'openaiCompatible' that posts each speech chunk
+    # to <base URL>/audio/transcriptions, for example on GoModel.
+    ./patches/0001-openai-compatible-transcription.patch
+  ];
+
   postPatch = ''
     # The updater needs a signing key and fetches GitHub releases. Nix
     # handles updates, so remove it from the bundle configuration.
@@ -213,8 +221,12 @@ rustPlatform.buildRustPackage (finalAttrs: {
       frontend/src-tauri/binaries/llama-helper-${triple}
   '';
 
-  # The tests need audio devices and model files.
-  doCheck = false;
+  # Most upstream tests need audio devices and model files. Run only the
+  # tests of the patches: their names contain "openai_compatible". They use a
+  # local fake HTTP server on 127.0.0.1 and an in-memory SQLite database.
+  doCheck = true;
+  cargoTestFlags = [ "--lib" ];
+  checkFlags = [ "openai_compatible" ];
 
   # Keep the app and its two sidecars together outside bin/. Meetily looks
   # for ffmpeg and llama-helper next to its own executable, and bin/ffmpeg

@@ -1,0 +1,1201 @@
+nixos-transcription patch 0001: OpenAI-compatible transcription provider.
+
+Base: Meetily v0.5.0 (Zackriya-Solutions/meetily, tag v0.5.0).
+
+Adds the transcription provider 'openaiCompatible'. It posts each speech
+chunk as a 16 kHz mono 16-bit WAV file to <base URL>/audio/transcriptions,
+with the multipart fields file, model, response_format=json and an optional
+language, and an optional "Authorization: Bearer <key>" header.
+
+- New: audio/transcription/openai_compatible_provider.rs, with tests that
+  use a fake HTTP server on 127.0.0.1.
+- New migration: transcript_settings.openaiCompatibleBaseUrl and
+  transcript_settings.openaiCompatibleApiKey.
+- engine.rs, retranscription.rs, import.rs: use the provider.
+- UI: OpenAICompatibleTranscriptSettings.tsx in the transcription settings.
+  The retranscribe and import dialogs offer the remote model.
+
+diff --git a/frontend/src-tauri/migrations/20261130000000_add_openai_compatible_transcription.sql b/frontend/src-tauri/migrations/20261130000000_add_openai_compatible_transcription.sql
+new file mode 100644
+index 0000000..59881e7
+--- /dev/null
++++ b/frontend/src-tauri/migrations/20261130000000_add_openai_compatible_transcription.sql
+@@ -0,0 +1,6 @@
++-- Migration: OpenAI-compatible transcription provider (nixos-transcription patch)
++-- The provider name is 'openaiCompatible'. The model is in the existing
++-- 'model' column. The base URL is for example https://gomodel.example/v1.
++
++ALTER TABLE transcript_settings ADD COLUMN openaiCompatibleBaseUrl TEXT;
++ALTER TABLE transcript_settings ADD COLUMN openaiCompatibleApiKey TEXT;
+diff --git a/frontend/src-tauri/src/api/api.rs b/frontend/src-tauri/src/api/api.rs
+index eec7221..0f447bb 100644
+--- a/frontend/src-tauri/src/api/api.rs
++++ b/frontend/src-tauri/src/api/api.rs
+@@ -102,6 +102,9 @@ pub struct TranscriptConfig {
+     pub model: String,
+     #[serde(rename = "apiKey")]
+     pub api_key: Option<String>,
++    /// Base URL of the OpenAI-compatible provider (nixos-transcription patch).
++    #[serde(rename = "baseUrl", default)]
++    pub base_url: Option<String>,
+ }
+ 
+ #[derive(Debug, Serialize, Deserialize)]
+@@ -110,6 +113,8 @@ pub struct SaveTranscriptConfigRequest {
+     pub model: String,
+     #[serde(rename = "apiKey")]
+     pub api_key: Option<String>,
++    #[serde(rename = "baseUrl", default)]
++    pub base_url: Option<String>,
+ }
+ 
+ #[derive(Debug, Serialize, Deserialize)]
+@@ -644,6 +649,7 @@ pub async fn api_get_transcript_config<R: Runtime>(
+                         provider: config.provider,
+                         model: config.model,
+                         api_key,
++                        base_url: config.openai_compatible_base_url,
+                     }))
+                 }
+                 Err(e) => {
+@@ -662,6 +668,7 @@ pub async fn api_get_transcript_config<R: Runtime>(
+                 provider: "parakeet".to_string(),
+                 model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                 api_key: None,
++                base_url: None,
+             }))
+         }
+         Err(e) => {
+@@ -678,6 +685,7 @@ pub async fn api_save_transcript_config<R: Runtime>(
+     provider: String,
+     model: String,
+     api_key: Option<String>,
++    base_url: Option<String>,
+     _auth_token: Option<String>,
+ ) -> Result<serde_json::Value, String> {
+     log_info!(
+@@ -703,6 +711,15 @@ pub async fn api_save_transcript_config<R: Runtime>(
+         }
+     }
+ 
++    // nixos-transcription patch: the base URL of the OpenAI-compatible provider.
++    // None leaves the saved value unchanged; an empty string clears it.
++    if let Some(url) = base_url {
++        if let Err(e) = SettingsRepository::save_transcript_base_url(pool, &url).await {
++            log_error!("Failed to save transcript base URL: {}", e);
++            return Err(e.to_string());
++        }
++    }
++
+     log_info!("Successfully saved transcript configuration.");
+     Ok(
+         serde_json::json!({ "status": "success", "message": "Transcript configuration saved successfully" }),
+diff --git a/frontend/src-tauri/src/audio/import.rs b/frontend/src-tauri/src/audio/import.rs
+index 8c70251..58a7b62 100644
+--- a/frontend/src-tauri/src/audio/import.rs
++++ b/frontend/src-tauri/src/audio/import.rs
+@@ -331,6 +331,9 @@ async fn run_import<R: Runtime>(
+ 
+     // Determine which provider to use (default to whisper)
+     let use_parakeet = provider.as_deref() == Some("parakeet");
++    // nixos-transcription patch: remote OpenAI-compatible endpoint.
++    let use_remote = provider.as_deref()
++        == Some(super::transcription::openai_compatible_provider::PROVIDER_ID);
+ 
+     emit_progress(&app, "copying", 5, "Creating meeting folder...");
+ 
+@@ -509,11 +512,20 @@ async fn run_import<R: Runtime>(
+     emit_progress(&app, "transcribing", 30, "Loading transcription engine...");
+ 
+     // Initialize the appropriate engine
+-    let whisper_engine = if !use_parakeet && total_segments > 0 {
++    let whisper_engine = if !use_parakeet && !use_remote && total_segments > 0 {
+         Some(get_or_init_whisper(&app, model.as_deref()).await?)
+     } else {
+         None
+     };
++    let remote_provider = if use_remote && total_segments > 0 {
++        Some(
++            super::transcription::OpenAICompatibleProvider::from_saved_settings(&app, model.as_deref())
++                .await
++                .map_err(|e| anyhow!(e))?,
++        )
++    } else {
++        None
++    };
+     let parakeet_engine = if use_parakeet && total_segments > 0 {
+         Some(get_or_init_parakeet(&app, model.as_deref()).await?)
+     } else {
+@@ -580,7 +592,14 @@ async fn run_import<R: Runtime>(
+         }
+ 
+         // Transcribe
+-        let (text, conf) = if use_parakeet {
++        let (text, conf) = if let Some(remote) = remote_provider.as_ref() {
++            use super::transcription::TranscriptionProvider;
++            let result = remote
++                .transcribe(segment.samples.clone(), language.clone())
++                .await
++                .map_err(|e| anyhow!("Remote transcription failed on segment {}: {}", i, e))?;
++            (result.text, result.confidence.unwrap_or(0.9f32))
++        } else if use_parakeet {
+             let engine = parakeet_engine.as_ref().unwrap();
+             let text = engine
+                 .transcribe_audio(segment.samples.clone())
+diff --git a/frontend/src-tauri/src/audio/retranscription.rs b/frontend/src-tauri/src/audio/retranscription.rs
+index d4ecb8d..43070f1 100644
+--- a/frontend/src-tauri/src/audio/retranscription.rs
++++ b/frontend/src-tauri/src/audio/retranscription.rs
+@@ -183,6 +183,9 @@ async fn run_retranscription<R: Runtime>(
+ 
+     // Determine which provider to use (default to whisper)
+     let use_parakeet = provider.as_deref() == Some("parakeet");
++    // nixos-transcription patch: remote OpenAI-compatible endpoint.
++    let use_remote = provider.as_deref()
++        == Some(super::transcription::openai_compatible_provider::PROVIDER_ID);
+ 
+     info!(
+         "Starting retranscription for meeting {} with language {:?}, model {:?}, provider {:?}",
+@@ -300,7 +303,7 @@ async fn run_retranscription<R: Runtime>(
+     emit_progress(&app, &meeting_id, "transcribing", 25, "Loading transcription engine...");
+ 
+     // Initialize the appropriate engine once (not per-segment)
+-    let whisper_engine = if !use_parakeet {
++    let whisper_engine = if !use_parakeet && !use_remote {
+         Some(get_or_init_whisper(&app, model.as_deref()).await?)
+     } else {
+         None
+@@ -310,6 +313,15 @@ async fn run_retranscription<R: Runtime>(
+     } else {
+         None
+     };
++    let remote_provider = if use_remote {
++        Some(
++            super::transcription::OpenAICompatibleProvider::from_saved_settings(&app, model.as_deref())
++                .await
++                .map_err(|e| anyhow!(e))?,
++        )
++    } else {
++        None
++    };
+ 
+     // Split very long segments at silence boundaries for better transcription quality.
+     // Hard cuts at arbitrary sample positions lose words at boundaries. Instead, scan
+@@ -369,7 +381,15 @@ async fn run_retranscription<R: Runtime>(
+         }
+ 
+         // Transcribe this segment
+-        let (text, conf) = if use_parakeet {
++        let (text, conf) = if let Some(remote) = remote_provider.as_ref() {
++            use super::transcription::TranscriptionProvider;
++            let result = remote
++                .transcribe(segment.samples.clone(), language.clone())
++                .await
++                .map_err(|e| anyhow!("Remote transcription failed on segment {}: {}", i, e))?;
++            // The endpoint gives no confidence. Use the same fixed value as Parakeet.
++            (result.text, result.confidence.unwrap_or(0.9f32))
++        } else if use_parakeet {
+             let engine = parakeet_engine.as_ref().unwrap();
+             let text = engine
+                 .transcribe_audio(segment.samples.clone())
+diff --git a/frontend/src-tauri/src/audio/transcription/engine.rs b/frontend/src-tauri/src/audio/transcription/engine.rs
+index 415cdc1..9bcc163 100644
+--- a/frontend/src-tauri/src/audio/transcription/engine.rs
++++ b/frontend/src-tauri/src/audio/transcription/engine.rs
+@@ -74,6 +74,7 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>)
+                 provider: "parakeet".to_string(),
+                 model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                 api_key: None,
++                base_url: None,
+             }
+         }
+         Err(e) => {
+@@ -82,6 +83,7 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>)
+                 provider: "parakeet".to_string(),
+                 model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                 api_key: None,
++                base_url: None,
+             }
+         }
+     };
+@@ -135,10 +137,22 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>)
+                 }
+             }
+         }
++        super::openai_compatible_provider::PROVIDER_ID => {
++            // nixos-transcription patch: a remote endpoint has no model to load.
++            // Check only that the settings are complete, so that a recording
++            // does not start with a provider that cannot work.
++            info!("🔍 Validating OpenAI-compatible transcription settings...");
++            super::openai_compatible_provider::OpenAICompatibleProvider::from_config(&config)
++                .map(|_| ())
++                .map_err(|e| {
++                    warn!("❌ OpenAI-compatible transcription settings are not valid: {}", e);
++                    e
++                })
++        }
+         other => {
+             warn!("❌ Unsupported transcription provider for local recording: {}", other);
+             Err(format!(
+-                "Provider '{}' is not supported for local transcription. Please select 'localWhisper' or 'parakeet'.",
++                "Provider '{}' is not supported for local transcription. Please select 'localWhisper', 'parakeet' or 'openaiCompatible'.",
+                 other
+             ))
+         }
+@@ -170,6 +184,7 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
+                 provider: "parakeet".to_string(),
+                 model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                 api_key: None,
++                base_url: None,
+             }
+         }
+         Err(e) => {
+@@ -178,6 +193,7 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
+                 provider: "parakeet".to_string(),
+                 model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                 api_key: None,
++                base_url: None,
+             }
+         }
+     };
+@@ -212,6 +228,12 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
+                 }
+             }
+         }
++        super::openai_compatible_provider::PROVIDER_ID => {
++            info!("🌐 Initializing OpenAI-compatible transcription provider");
++            let provider =
++                super::openai_compatible_provider::OpenAICompatibleProvider::from_config(&config)?;
++            Ok(TranscriptionEngine::Provider(Arc::new(provider)))
++        }
+         "localWhisper" | _ => {
+             info!("🎤 Initializing Whisper transcription engine");
+             let whisper_engine = get_or_init_whisper(app).await?;
+diff --git a/frontend/src-tauri/src/audio/transcription/mod.rs b/frontend/src-tauri/src/audio/transcription/mod.rs
+index 10bd7ca..86f49ea 100644
+--- a/frontend/src-tauri/src/audio/transcription/mod.rs
++++ b/frontend/src-tauri/src/audio/transcription/mod.rs
+@@ -5,6 +5,7 @@
+ pub mod provider;
+ pub mod whisper_provider;
+ pub mod parakeet_provider;
++pub mod openai_compatible_provider;
+ pub mod engine;
+ pub mod worker;
+ 
+@@ -12,6 +13,7 @@ pub mod worker;
+ pub use provider::{TranscriptionError, TranscriptionProvider, TranscriptResult};
+ pub use whisper_provider::WhisperProvider;
+ pub use parakeet_provider::ParakeetProvider;
++pub use openai_compatible_provider::OpenAICompatibleProvider;
+ pub use engine::{
+     TranscriptionEngine,
+     validate_transcription_model_ready,
+diff --git a/frontend/src-tauri/src/audio/transcription/openai_compatible_provider.rs b/frontend/src-tauri/src/audio/transcription/openai_compatible_provider.rs
+new file mode 100644
+index 0000000..cf55c2f
+--- /dev/null
++++ b/frontend/src-tauri/src/audio/transcription/openai_compatible_provider.rs
+@@ -0,0 +1,440 @@
++// audio/transcription/openai_compatible_provider.rs
++//
++// Transcription provider for an OpenAI-compatible `/audio/transcriptions`
++// endpoint (for example GoModel). This file is part of the nixos-transcription
++// patch set; it is not in upstream Meetily.
++//
++// Each speech chunk is sent as a 16 kHz mono 16-bit PCM WAV file in a
++// multipart form with the fields `file`, `model`, `response_format=json`, and
++// an optional `language`. The response must be JSON with a `text` field.
++
++use super::provider::{TranscriptionError, TranscriptionProvider, TranscriptResult};
++use async_trait::async_trait;
++use log::{info, warn};
++use std::time::Duration;
++use tauri::{AppHandle, Manager, Runtime};
++
++/// Provider name stored in `transcript_settings.provider`.
++pub const PROVIDER_ID: &str = "openaiCompatible";
++
++const SAMPLE_RATE: u32 = 16_000;
++const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
++const MAX_ERROR_BODY_CHARS: usize = 300;
++
++#[derive(Clone)]
++pub struct OpenAICompatibleProvider {
++    client: reqwest::Client,
++    endpoint: String,
++    api_key: Option<String>,
++    model: String,
++}
++
++impl OpenAICompatibleProvider {
++    /// `base_url` is the API base, for example `https://gomodel.example/v1`.
++    /// The provider appends `/audio/transcriptions`.
++    pub fn new(base_url: &str, api_key: Option<String>, model: &str) -> Result<Self, String> {
++        let base = base_url.trim().trim_end_matches('/');
++        if base.is_empty() {
++            return Err("The OpenAI-compatible transcription provider needs a base URL. Set it in the transcription settings.".to_string());
++        }
++        if !(base.starts_with("http://") || base.starts_with("https://")) {
++            return Err(format!(
++                "The transcription base URL must start with http:// or https:// (got '{}')",
++                base
++            ));
++        }
++        let model = model.trim();
++        if model.is_empty() {
++            return Err("The OpenAI-compatible transcription provider needs a model name. Set it in the transcription settings.".to_string());
++        }
++        let client = reqwest::Client::builder()
++            .timeout(REQUEST_TIMEOUT)
++            .build()
++            .map_err(|e| format!("Failed to create the HTTP client: {}", e))?;
++        Ok(Self {
++            client,
++            endpoint: format!("{}/audio/transcriptions", base),
++            api_key: api_key.filter(|k| !k.trim().is_empty()),
++            model: model.to_string(),
++        })
++    }
++
++    /// Build the provider from a transcript configuration whose provider is
++    /// `openaiCompatible`.
++    pub fn from_config(config: &crate::api::api::TranscriptConfig) -> Result<Self, String> {
++        if config.provider != PROVIDER_ID {
++            return Err(format!(
++                "The transcription provider is '{}', not '{}'",
++                config.provider, PROVIDER_ID
++            ));
++        }
++        let provider = Self::new(
++            config.base_url.as_deref().unwrap_or(""),
++            config.api_key.clone(),
++            &config.model,
++        )?;
++        provider.log_settings();
++        Ok(provider)
++    }
++
++    /// Build the provider for a batch job (retranscription or import).
++    ///
++    /// The base URL and the API key come from their own columns, so the batch
++    /// job works also when another provider is the saved default. The model is
++    /// `model_override` if it is not empty. Otherwise it is the saved model,
++    /// but only if the saved provider is `openaiCompatible`.
++    pub async fn from_saved_settings<R: Runtime>(
++        app: &AppHandle<R>,
++        model_override: Option<&str>,
++    ) -> Result<Self, String> {
++        use crate::database::repositories::setting::SettingsRepository;
++        let state = app
++            .try_state::<crate::state::AppState>()
++            .ok_or_else(|| "App state not available".to_string())?;
++        let pool = state.db_manager.pool();
++        let saved = SettingsRepository::get_transcript_config(pool)
++            .await
++            .map_err(|e| format!("Failed to read the transcript settings: {}", e))?;
++        let (base_url, api_key, saved_model) = match saved {
++            Some(row) => {
++                let saved_model = if row.provider == PROVIDER_ID { Some(row.model) } else { None };
++                (row.openai_compatible_base_url, row.openai_compatible_api_key, saved_model)
++            }
++            None => (None, None, None),
++        };
++        let model = model_override
++            .map(str::trim)
++            .filter(|m| !m.is_empty())
++            .map(str::to_string)
++            .or(saved_model)
++            .unwrap_or_default();
++        let provider = Self::new(base_url.as_deref().unwrap_or(""), api_key, &model)?;
++        provider.log_settings();
++        Ok(provider)
++    }
++
++    fn log_settings(&self) {
++        info!(
++            "OpenAI-compatible transcription: endpoint={}, model={}, api key set={}",
++            crate::utils::url_origin_for_log(&self.endpoint),
++            self.model,
++            self.api_key.is_some()
++        );
++    }
++
++    pub fn endpoint(&self) -> &str {
++        &self.endpoint
++    }
++}
++
++/// Encode f32 samples (16 kHz mono, range -1..1) as a 16-bit PCM WAV file.
++pub fn encode_wav_pcm16(samples: &[f32], sample_rate: u32) -> Vec<u8> {
++    let data_len = (samples.len() * 2) as u32;
++    let mut out = Vec::with_capacity(44 + data_len as usize);
++    out.extend_from_slice(b"RIFF");
++    out.extend_from_slice(&(36 + data_len).to_le_bytes());
++    out.extend_from_slice(b"WAVE");
++    out.extend_from_slice(b"fmt ");
++    out.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
++    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
++    out.extend_from_slice(&1u16.to_le_bytes()); // mono
++    out.extend_from_slice(&sample_rate.to_le_bytes());
++    out.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
++    out.extend_from_slice(&2u16.to_le_bytes()); // block align
++    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
++    out.extend_from_slice(b"data");
++    out.extend_from_slice(&data_len.to_le_bytes());
++    for s in samples {
++        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
++        out.extend_from_slice(&v.to_le_bytes());
++    }
++    out
++}
++
++fn truncate_chars(s: &str, max: usize) -> String {
++    let mut out: String = s.chars().take(max).collect();
++    if s.chars().count() > max {
++        out.push('…');
++    }
++    out
++}
++
++#[derive(serde::Deserialize)]
++struct TranscriptionResponse {
++    text: String,
++}
++
++#[async_trait]
++impl TranscriptionProvider for OpenAICompatibleProvider {
++    async fn transcribe(
++        &self,
++        audio: Vec<f32>,
++        language: Option<String>,
++    ) -> std::result::Result<TranscriptResult, TranscriptionError> {
++        if audio.len() < 1600 {
++            return Err(TranscriptionError::AudioTooShort {
++                samples: audio.len(),
++                minimum: 1600,
++            });
++        }
++        let wav = encode_wav_pcm16(&audio, SAMPLE_RATE);
++        let file_part = reqwest::multipart::Part::bytes(wav)
++            .file_name("audio.wav")
++            .mime_str("audio/wav")
++            .map_err(|e| TranscriptionError::EngineFailed(e.to_string()))?;
++        let mut form = reqwest::multipart::Form::new()
++            .part("file", file_part)
++            .text("model", self.model.clone())
++            .text("response_format", "json");
++        if let Some(lang) = language.filter(|l| !l.is_empty() && l != "auto") {
++            form = form.text("language", lang);
++        }
++
++        let mut request = self.client.post(&self.endpoint).multipart(form);
++        if let Some(key) = &self.api_key {
++            request = request.bearer_auth(key);
++        }
++
++        let response = request.send().await.map_err(|e| {
++            // reqwest errors carry the URL, not the headers, so the key is not in the message.
++            TranscriptionError::EngineFailed(format!("Request to the transcription endpoint failed: {}", e))
++        })?;
++        let status = response.status();
++        let body = response.text().await.map_err(|e| {
++            TranscriptionError::EngineFailed(format!("Failed to read the transcription response: {}", e))
++        })?;
++        if !status.is_success() {
++            warn!("Transcription endpoint returned HTTP {}", status);
++            return Err(TranscriptionError::EngineFailed(format!(
++                "Transcription endpoint returned HTTP {}: {}",
++                status.as_u16(),
++                truncate_chars(body.trim(), MAX_ERROR_BODY_CHARS)
++            )));
++        }
++        let parsed: TranscriptionResponse = serde_json::from_str(&body).map_err(|e| {
++            TranscriptionError::EngineFailed(format!(
++                "The transcription response is not JSON with a 'text' field ({}): {}",
++                e,
++                truncate_chars(body.trim(), MAX_ERROR_BODY_CHARS)
++            ))
++        })?;
++        Ok(TranscriptResult {
++            text: parsed.text.trim().to_string(),
++            confidence: None,
++            is_partial: false,
++        })
++    }
++
++    async fn is_model_loaded(&self) -> bool {
++        // A remote endpoint has no local model to load.
++        true
++    }
++
++    async fn get_current_model(&self) -> Option<String> {
++        Some(self.model.clone())
++    }
++
++    fn provider_name(&self) -> &'static str {
++        "OpenAI-compatible"
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++    use tokio::net::TcpListener;
++
++    struct Captured {
++        request_line: String,
++        headers: Vec<(String, String)>,
++        body: Vec<u8>,
++    }
++
++    impl Captured {
++        fn header(&self, name: &str) -> Option<&str> {
++            self.headers
++                .iter()
++                .find(|(k, _)| k.eq_ignore_ascii_case(name))
++                .map(|(_, v)| v.as_str())
++        }
++    }
++
++    /// Accept one HTTP/1.1 request, answer with `status` and `body`, and
++    /// return the request that the client sent.
++    async fn fake_server(
++        status: u16,
++        body: &'static str,
++    ) -> (String, tokio::task::JoinHandle<Captured>) {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let handle = tokio::spawn(async move {
++            let (mut sock, _) = listener.accept().await.unwrap();
++            let mut buf = Vec::new();
++            let mut tmp = [0u8; 8192];
++            let header_end = loop {
++                let n = sock.read(&mut tmp).await.unwrap();
++                assert!(n > 0, "client closed the connection before the headers ended");
++                buf.extend_from_slice(&tmp[..n]);
++                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
++                    break pos + 4;
++                }
++            };
++            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
++            let mut lines = head.split("\r\n");
++            let request_line = lines.next().unwrap().to_string();
++            let headers: Vec<(String, String)> = lines
++                .filter(|l| !l.is_empty())
++                .map(|l| {
++                    let (k, v) = l.split_once(':').unwrap();
++                    (k.trim().to_string(), v.trim().to_string())
++                })
++                .collect();
++            let content_length: usize = headers
++                .iter()
++                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
++                .map(|(_, v)| v.parse().unwrap())
++                .expect("the client must send Content-Length");
++            while buf.len() < header_end + content_length {
++                let n = sock.read(&mut tmp).await.unwrap();
++                assert!(n > 0, "client closed the connection before the body ended");
++                buf.extend_from_slice(&tmp[..n]);
++            }
++            let body_bytes = buf[header_end..header_end + content_length].to_vec();
++            let reason = if status == 200 { "OK" } else { "Error" };
++            let response = format!(
++                "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
++                status,
++                reason,
++                body.len(),
++                body
++            );
++            sock.write_all(response.as_bytes()).await.unwrap();
++            sock.shutdown().await.ok();
++            Captured {
++                request_line,
++                headers,
++                body: body_bytes,
++            }
++        });
++        (format!("http://{}/v1", addr), handle)
++    }
++
++    /// Return the value of a multipart text field, or the raw bytes of a file field.
++    fn multipart_field(body: &[u8], boundary: &str, name: &str) -> Option<(String, Vec<u8>)> {
++        let delimiter = format!("--{}", boundary);
++        let text = body;
++        let mut parts = Vec::new();
++        let mut start = 0;
++        while let Some(pos) = find(&text[start..], delimiter.as_bytes()) {
++            let abs = start + pos;
++            parts.push(abs);
++            start = abs + delimiter.len();
++        }
++        for w in parts.windows(2) {
++            let part = &text[w[0] + delimiter.len()..w[1]];
++            let part = part.strip_prefix(b"\r\n").unwrap_or(part);
++            let split = find(part, b"\r\n\r\n")?;
++            let head = String::from_utf8_lossy(&part[..split]).to_string();
++            let mut content = part[split + 4..].to_vec();
++            if content.ends_with(b"\r\n") {
++                content.truncate(content.len() - 2);
++            }
++            if head.contains(&format!("name=\"{}\"", name)) {
++                return Some((head, content));
++            }
++        }
++        None
++    }
++
++    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
++        hay.windows(needle.len()).position(|w| w == needle)
++    }
++
++    fn tone(samples: usize) -> Vec<f32> {
++        (0..samples).map(|i| ((i as f32) * 0.05).sin() * 0.5).collect()
++    }
++
++    #[tokio::test]
++    async fn openai_compatible_sends_expected_request_and_parses_text() {
++        let (base, server) = fake_server(200, r#"{"text":"  hello from the fake server  "}"#).await;
++        let provider = OpenAICompatibleProvider::new(
++            &format!("{}/", base),
++            Some("test-key-123".to_string()),
++            "fwdesktop-audio/qwen3-asr-0.6b",
++        )
++        .unwrap();
++        let audio = tone(16_000);
++        let result = provider.transcribe(audio.clone(), Some("en".to_string())).await.unwrap();
++        assert_eq!(result.text, "hello from the fake server");
++        assert_eq!(result.confidence, None);
++        assert!(!result.is_partial);
++
++        let req = server.await.unwrap();
++        assert_eq!(req.request_line, "POST /v1/audio/transcriptions HTTP/1.1");
++        assert_eq!(req.header("authorization"), Some("Bearer test-key-123"));
++        let content_type = req.header("content-type").unwrap().to_string();
++        assert!(content_type.starts_with("multipart/form-data; boundary="), "{}", content_type);
++        let boundary = content_type.split("boundary=").nth(1).unwrap();
++
++        let (_, model) = multipart_field(&req.body, boundary, "model").expect("model field");
++        assert_eq!(model, b"fwdesktop-audio/qwen3-asr-0.6b");
++        let (_, format) = multipart_field(&req.body, boundary, "response_format").expect("response_format field");
++        assert_eq!(format, b"json");
++        let (_, lang) = multipart_field(&req.body, boundary, "language").expect("language field");
++        assert_eq!(lang, b"en");
++
++        let (file_head, wav) = multipart_field(&req.body, boundary, "file").expect("file field");
++        assert!(file_head.contains("filename=\"audio.wav\""), "{}", file_head);
++        assert!(file_head.to_ascii_lowercase().contains("content-type: audio/wav"), "{}", file_head);
++        assert_eq!(&wav[0..4], b"RIFF");
++        assert_eq!(&wav[8..12], b"WAVE");
++        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1, "mono");
++        assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 16_000, "16 kHz");
++        assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 16, "16-bit");
++        assert_eq!(wav.len(), 44 + audio.len() * 2);
++        assert_eq!(wav, encode_wav_pcm16(&audio, 16_000));
++    }
++
++    #[tokio::test]
++    async fn openai_compatible_omits_auth_and_auto_language() {
++        let (base, server) = fake_server(200, r#"{"text":"ok"}"#).await;
++        let provider = OpenAICompatibleProvider::new(&base, Some("  ".to_string()), "m").unwrap();
++        provider.transcribe(tone(4_000), Some("auto".to_string())).await.unwrap();
++        let req = server.await.unwrap();
++        assert_eq!(req.header("authorization"), None);
++        let ct = req.header("content-type").unwrap().to_string();
++        let boundary = ct.split("boundary=").nth(1).unwrap();
++        assert!(multipart_field(&req.body, boundary, "language").is_none());
++    }
++
++    #[tokio::test]
++    async fn openai_compatible_reports_http_errors_without_the_key() {
++        let (base, server) = fake_server(401, r#"{"error":"bad key"}"#).await;
++        let provider =
++            OpenAICompatibleProvider::new(&base, Some("secret-key-xyz".to_string()), "m").unwrap();
++        let err = provider.transcribe(tone(4_000), None).await.unwrap_err().to_string();
++        server.await.unwrap();
++        assert!(err.contains("HTTP 401"), "{}", err);
++        assert!(err.contains("bad key"), "{}", err);
++        assert!(!err.contains("secret-key-xyz"), "{}", err);
++    }
++
++    #[tokio::test]
++    async fn openai_compatible_rejects_a_response_without_text() {
++        let (base, server) = fake_server(200, r#"{"transcript":"wrong field"}"#).await;
++        let provider = OpenAICompatibleProvider::new(&base, None, "m").unwrap();
++        let err = provider.transcribe(tone(4_000), None).await.unwrap_err().to_string();
++        server.await.unwrap();
++        assert!(err.contains("'text' field"), "{}", err);
++    }
++
++    #[test]
++    fn openai_compatible_validates_settings() {
++        assert!(OpenAICompatibleProvider::new("", None, "m").is_err());
++        assert!(OpenAICompatibleProvider::new("gomodel:8080/v1", None, "m").is_err());
++        assert!(OpenAICompatibleProvider::new("http://h/v1", None, " ").is_err());
++        let p = OpenAICompatibleProvider::new(" https://h.example/v1/ ", None, "m").unwrap();
++        assert_eq!(p.endpoint(), "https://h.example/v1/audio/transcriptions");
++    }
++}
+diff --git a/frontend/src-tauri/src/database/models.rs b/frontend/src-tauri/src/database/models.rs
+index 9cc8f57..cf44d72 100644
+--- a/frontend/src-tauri/src/database/models.rs
++++ b/frontend/src-tauri/src/database/models.rs
+@@ -127,4 +127,10 @@ pub struct TranscriptSetting {
+     #[sqlx(rename = "openaiApiKey")]
+     #[serde(rename = "openaiApiKey")]
+     pub openai_api_key: Option<String>,
++    #[sqlx(rename = "openaiCompatibleBaseUrl")]
++    #[serde(rename = "openaiCompatibleBaseUrl")]
++    pub openai_compatible_base_url: Option<String>,
++    #[sqlx(rename = "openaiCompatibleApiKey")]
++    #[serde(rename = "openaiCompatibleApiKey")]
++    pub openai_compatible_api_key: Option<String>,
+ }
+diff --git a/frontend/src-tauri/src/database/repositories/setting.rs b/frontend/src-tauri/src/database/repositories/setting.rs
+index 79583f9..9ea79c4 100644
+--- a/frontend/src-tauri/src/database/repositories/setting.rs
++++ b/frontend/src-tauri/src/database/repositories/setting.rs
+@@ -184,6 +184,7 @@ impl SettingsRepository {
+             "elevenLabs" => "elevenLabsApiKey",
+             "groq" => "groqApiKey",
+             "openai" => "openaiApiKey",
++            "openaiCompatible" => "openaiCompatibleApiKey",
+             _ => {
+                 return Err(sqlx::Error::Protocol(
+                     format!("Invalid provider: {}", provider).into(),
+@@ -205,6 +206,39 @@ impl SettingsRepository {
+         Ok(())
+     }
+ 
++    /// Save the base URL of the OpenAI-compatible transcription provider
++    /// (nixos-transcription patch). An empty value clears it.
++    pub async fn save_transcript_base_url(
++        pool: &SqlitePool,
++        base_url: &str,
++    ) -> std::result::Result<(), sqlx::Error> {
++        let value = base_url.trim();
++        let value: Option<&str> = if value.is_empty() { None } else { Some(value) };
++        let query = format!(
++            r#"
++            INSERT INTO transcript_settings (id, provider, model, openaiCompatibleBaseUrl)
++            VALUES ('1', 'parakeet', '{}', $1)
++            ON CONFLICT(id) DO UPDATE SET
++                openaiCompatibleBaseUrl = $1
++            "#,
++            crate::config::DEFAULT_PARAKEET_MODEL
++        );
++        sqlx::query(&query).bind(value).execute(pool).await?;
++        Ok(())
++    }
++
++    /// Read the base URL of the OpenAI-compatible transcription provider.
++    pub async fn get_transcript_base_url(
++        pool: &SqlitePool,
++    ) -> std::result::Result<Option<String>, sqlx::Error> {
++        let value: Option<Option<String>> = sqlx::query_scalar(
++            "SELECT openaiCompatibleBaseUrl FROM transcript_settings WHERE id = '1' LIMIT 1",
++        )
++        .fetch_optional(pool)
++        .await?;
++        Ok(value.flatten())
++    }
++
+     pub async fn get_transcript_api_key(
+         pool: &SqlitePool,
+         provider: &str,
+@@ -216,6 +250,7 @@ impl SettingsRepository {
+             "elevenLabs" => "elevenLabsApiKey",
+             "groq" => "groqApiKey",
+             "openai" => "openaiApiKey",
++            "openaiCompatible" => "openaiCompatibleApiKey",
+             _ => {
+                 return Err(sqlx::Error::Protocol(
+                     format!("Invalid provider: {}", provider).into(),
+@@ -227,8 +262,8 @@ impl SettingsRepository {
+             "SELECT {} FROM transcript_settings WHERE id = '1' LIMIT 1",
+             api_key_column
+         );
+-        let api_key = sqlx::query_scalar(&query).fetch_optional(pool).await?;
+-        Ok(api_key)
++        let api_key: Option<Option<String>> = sqlx::query_scalar(&query).fetch_optional(pool).await?;
++        Ok(api_key.flatten())
+     }
+ 
+     pub async fn delete_api_key(
+@@ -346,3 +381,69 @@ impl SettingsRepository {
+         Ok(())
+     }
+ }
++
++// nixos-transcription patch: the OpenAI-compatible transcription settings.
++#[cfg(test)]
++mod openai_compatible_tests {
++    use super::*;
++    use sqlx::sqlite::SqlitePoolOptions;
++
++    /// An in-memory database with all migrations. One connection, because each
++    /// connection to `sqlite::memory:` opens a different database.
++    async fn migrated_pool() -> SqlitePool {
++        let pool = SqlitePoolOptions::new()
++            .max_connections(1)
++            .connect("sqlite::memory:")
++            .await
++            .unwrap();
++        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
++        pool
++    }
++
++    #[tokio::test]
++    async fn openai_compatible_settings_round_trip() {
++        let pool = migrated_pool().await;
++
++        // No row yet: no base URL, and no key.
++        assert_eq!(SettingsRepository::get_transcript_base_url(&pool).await.unwrap(), None);
++
++        SettingsRepository::save_transcript_config(&pool, "openaiCompatible", "fwdesktop-audio/qwen3-asr-0.6b")
++            .await
++            .unwrap();
++        // The key column is NULL. A NULL key must read as None, not as an error.
++        assert_eq!(
++            SettingsRepository::get_transcript_api_key(&pool, "openaiCompatible").await.unwrap(),
++            None
++        );
++
++        SettingsRepository::save_transcript_base_url(&pool, " https://gomodel.example/v1 ")
++            .await
++            .unwrap();
++        SettingsRepository::save_transcript_api_key(&pool, "openaiCompatible", "k-123")
++            .await
++            .unwrap();
++
++        let row = SettingsRepository::get_transcript_config(&pool).await.unwrap().unwrap();
++        assert_eq!(row.provider, "openaiCompatible");
++        assert_eq!(row.model, "fwdesktop-audio/qwen3-asr-0.6b");
++        assert_eq!(row.openai_compatible_base_url.as_deref(), Some("https://gomodel.example/v1"));
++        assert_eq!(row.openai_compatible_api_key.as_deref(), Some("k-123"));
++        assert_eq!(
++            SettingsRepository::get_transcript_api_key(&pool, "openaiCompatible").await.unwrap(),
++            Some("k-123".to_string())
++        );
++
++        // A switch to another provider keeps the remote settings.
++        SettingsRepository::save_transcript_config(&pool, "parakeet", "parakeet-tdt-0.6b-v3-int8")
++            .await
++            .unwrap();
++        assert_eq!(
++            SettingsRepository::get_transcript_base_url(&pool).await.unwrap().as_deref(),
++            Some("https://gomodel.example/v1")
++        );
++
++        // An empty base URL clears it.
++        SettingsRepository::save_transcript_base_url(&pool, "").await.unwrap();
++        assert_eq!(SettingsRepository::get_transcript_base_url(&pool).await.unwrap(), None);
++    }
++}
+diff --git a/frontend/src/components/ImportAudio/ImportAudioDialog.tsx b/frontend/src/components/ImportAudio/ImportAudioDialog.tsx
+index 56995a9..67c1d29 100644
+--- a/frontend/src/components/ImportAudio/ImportAudioDialog.tsx
++++ b/frontend/src/components/ImportAudio/ImportAudioDialog.tsx
+@@ -395,7 +395,7 @@ export function ImportAudioDialog({
+                                   key={`${model.provider}:${model.name}`}
+                                   value={`${model.provider}:${model.name}`}
+                                 >
+-                                  {model.displayName} ({Math.round(model.size_mb)} MB)
++                                  {model.displayName}{model.size_mb > 0 ? ` (${Math.round(model.size_mb)} MB)` : ''}
+                                 </SelectItem>
+                               ))}
+                             </SelectContent>
+diff --git a/frontend/src/components/MeetingDetails/RetranscribeDialog.tsx b/frontend/src/components/MeetingDetails/RetranscribeDialog.tsx
+index 54298ce..a561141 100644
+--- a/frontend/src/components/MeetingDetails/RetranscribeDialog.tsx
++++ b/frontend/src/components/MeetingDetails/RetranscribeDialog.tsx
+@@ -349,7 +349,7 @@ export function RetranscribeDialog({
+                 <SelectContent>
+                   {availableModels.map((model) => (
+                     <SelectItem key={`${model.provider}:${model.name}`} value={`${model.provider}:${model.name}`}>
+-                      {model.displayName} ({Math.round(model.size_mb)} MB)
++                      {model.displayName}{model.size_mb > 0 ? ` (${Math.round(model.size_mb)} MB)` : ''}
+                     </SelectItem>
+                   ))}
+                 </SelectContent>
+diff --git a/frontend/src/components/OpenAICompatibleTranscriptSettings.tsx b/frontend/src/components/OpenAICompatibleTranscriptSettings.tsx
+new file mode 100644
+index 0000000..08d06c8
+--- /dev/null
++++ b/frontend/src/components/OpenAICompatibleTranscriptSettings.tsx
+@@ -0,0 +1,121 @@
++// nixos-transcription patch: settings for the OpenAI-compatible transcription
++// provider ('openaiCompatible'). Meetily posts each speech chunk to
++// `<base URL>/audio/transcriptions`, for example on a GoModel gateway.
++import { useEffect, useState } from 'react';
++import { invoke } from '@tauri-apps/api/core';
++import { toast } from 'sonner';
++import { Input } from './ui/input';
++import { Button } from './ui/button';
++import { Label } from './ui/label';
++import { Eye, EyeOff } from 'lucide-react';
++import type { TranscriptModelProps } from './TranscriptSettings';
++
++export const OPENAI_COMPATIBLE_PROVIDER = 'openaiCompatible' as const;
++
++interface Props {
++    transcriptModelConfig: TranscriptModelProps;
++    setTranscriptModelConfig: (config: TranscriptModelProps) => void;
++    onSaved?: () => void;
++}
++
++export function OpenAICompatibleTranscriptSettings({ transcriptModelConfig, setTranscriptModelConfig, onSaved }: Props) {
++    const isActive = transcriptModelConfig.provider === OPENAI_COMPATIBLE_PROVIDER;
++    const [baseUrl, setBaseUrl] = useState<string>(transcriptModelConfig.baseUrl ?? '');
++    const [model, setModel] = useState<string>(isActive ? transcriptModelConfig.model : '');
++    const [apiKey, setApiKey] = useState<string>('');
++    const [showApiKey, setShowApiKey] = useState<boolean>(false);
++    const [saving, setSaving] = useState<boolean>(false);
++
++    // Load the saved key and base URL, also when another provider is active.
++    useEffect(() => {
++        invoke<string>('api_get_transcript_api_key', { provider: OPENAI_COMPATIBLE_PROVIDER })
++            .then((key) => setApiKey(key || ''))
++            .catch((err) => console.error('Failed to load the OpenAI-compatible API key:', err));
++        invoke<TranscriptModelProps | null>('api_get_transcript_config')
++            .then((config) => {
++                if (config?.baseUrl) setBaseUrl(config.baseUrl);
++            })
++            .catch((err) => console.error('Failed to load the transcript config:', err));
++    }, []);
++
++    const urlIsValid = /^https?:\/\/\S+$/.test(baseUrl.trim());
++    const canSave = urlIsValid && model.trim().length > 0 && !saving;
++
++    const save = async () => {
++        setSaving(true);
++        try {
++            await invoke('api_save_transcript_config', {
++                provider: OPENAI_COMPATIBLE_PROVIDER,
++                model: model.trim(),
++                apiKey: apiKey.trim(),
++                baseUrl: baseUrl.trim(),
++            });
++            setTranscriptModelConfig({
++                ...transcriptModelConfig,
++                provider: OPENAI_COMPATIBLE_PROVIDER,
++                model: model.trim(),
++                apiKey: apiKey.trim() || null,
++                baseUrl: baseUrl.trim(),
++            });
++            toast.success('Transcription provider saved');
++            onSaved?.();
++        } catch (error) {
++            console.error('Failed to save the OpenAI-compatible transcription settings:', error);
++            toast.error('Failed to save the transcription settings', { description: String(error) });
++        } finally {
++            setSaving(false);
++        }
++    };
++
++    return (
++        <div className="mt-6 space-y-3 mx-1">
++            <p className="text-sm text-gray-600">
++                Meetily sends each speech chunk as a WAV file to an OpenAI-compatible
++                <code className="mx-1">/audio/transcriptions</code> endpoint. The audio leaves this computer.
++            </p>
++            <div>
++                <Label className="block text-sm font-medium text-gray-700 mb-1">Base URL</Label>
++                <Input
++                    value={baseUrl}
++                    onChange={(e) => setBaseUrl(e.target.value)}
++                    placeholder="https://gomodel.example/v1"
++                    spellCheck={false}
++                />
++                {baseUrl.trim() !== '' && !urlIsValid && (
++                    <p className="text-xs text-red-600 mt-1">The URL must start with http:// or https://</p>
++                )}
++            </div>
++            <div>
++                <Label className="block text-sm font-medium text-gray-700 mb-1">Model</Label>
++                <Input
++                    value={model}
++                    onChange={(e) => setModel(e.target.value)}
++                    placeholder="fwdesktop-audio/qwen3-asr-0.6b"
++                    spellCheck={false}
++                />
++            </div>
++            <div>
++                <Label className="block text-sm font-medium text-gray-700 mb-1">API key (optional)</Label>
++                <div className="relative">
++                    <Input
++                        type={showApiKey ? 'text' : 'password'}
++                        className="pr-12"
++                        value={apiKey}
++                        onChange={(e) => setApiKey(e.target.value)}
++                        placeholder="Sent as Authorization: Bearer"
++                        autoComplete="off"
++                        spellCheck={false}
++                    />
++                    <div className="absolute inset-y-0 right-0 pr-1 flex items-center">
++                        <Button type="button" variant="ghost" size="icon" onClick={() => setShowApiKey(!showApiKey)}>
++                            {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
++                        </Button>
++                    </div>
++                </div>
++            </div>
++            <Button type="button" onClick={save} disabled={!canSave}>
++                {saving ? 'Saving…' : isActive ? 'Save' : 'Use this provider'}
++            </Button>
++        </div>
++    );
++}
+diff --git a/frontend/src/components/TranscriptSettings.tsx b/frontend/src/components/TranscriptSettings.tsx
+index 1469067..c8b009e 100644
+--- a/frontend/src/components/TranscriptSettings.tsx
++++ b/frontend/src/components/TranscriptSettings.tsx
+@@ -7,12 +7,15 @@ import { Label } from './ui/label';
+ import { Eye, EyeOff, Lock, Unlock } from 'lucide-react';
+ import { ModelManager } from './WhisperModelManager';
+ import { ParakeetModelManager } from './ParakeetModelManager';
++import { OpenAICompatibleTranscriptSettings } from './OpenAICompatibleTranscriptSettings';
+ 
+ 
+ export interface TranscriptModelProps {
+-    provider: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
++    provider: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai' | 'openaiCompatible';
+     model: string;
+     apiKey?: string | null;
++    // nixos-transcription patch: base URL of the OpenAI-compatible provider.
++    baseUrl?: string | null;
+ }
+ 
+ export interface TranscriptSettingsProps {
+@@ -57,6 +60,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+         elevenLabs: ['eleven_multilingual_v2'],
+         groq: ['llama-3.3-70b-versatile'],
+         openai: ['gpt-4o'],
++        openaiCompatible: [], // Free-text fields in OpenAICompatibleTranscriptSettings
+     };
+     const requiresApiKey = transcriptModelConfig.provider === 'deepgram' || transcriptModelConfig.provider === 'elevenLabs' || transcriptModelConfig.provider === 'openai' || transcriptModelConfig.provider === 'groq';
+ 
+@@ -112,7 +116,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+                                 onValueChange={(value) => {
+                                     const provider = value as TranscriptModelProps['provider'];
+                                     setUiProvider(provider);
+-                                    if (provider !== 'localWhisper' && provider !== 'parakeet') {
++                                    if (provider !== 'localWhisper' && provider !== 'parakeet' && provider !== 'openaiCompatible') {
+                                         fetchApiKey(provider);
+                                     }
+                                 }}
+@@ -123,6 +127,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+                                 <SelectContent>
+                                     <SelectItem value="parakeet">⚡ Parakeet (Recommended - Real-time / Accurate)</SelectItem>
+                                     <SelectItem value="localWhisper">🏠 Local Whisper (High Accuracy)</SelectItem>
++                                    <SelectItem value="openaiCompatible">🌐 OpenAI-compatible endpoint (for example GoModel)</SelectItem>
+                                     {/* <SelectItem value="deepgram">☁️ Deepgram (Backup)</SelectItem>
+                                     <SelectItem value="elevenLabs">☁️ ElevenLabs</SelectItem>
+                                     <SelectItem value="groq">☁️ Groq</SelectItem>
+@@ -130,7 +135,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+                                 </SelectContent>
+                             </Select>
+ 
+-                            {uiProvider !== 'localWhisper' && uiProvider !== 'parakeet' && (
++                            {uiProvider !== 'localWhisper' && uiProvider !== 'parakeet' && uiProvider !== 'openaiCompatible' && (
+                                 <Select
+                                     value={transcriptModelConfig.model}
+                                     onValueChange={(value) => {
+@@ -173,6 +178,14 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+                     )}
+ 
+ 
++                    {uiProvider === 'openaiCompatible' && (
++                        <OpenAICompatibleTranscriptSettings
++                            transcriptModelConfig={transcriptModelConfig}
++                            setTranscriptModelConfig={setTranscriptModelConfig}
++                            onSaved={onModelSelect}
++                        />
++                    )}
++
+                     {requiresApiKey && (
+                         <div>
+                             <Label className="block text-sm font-medium text-gray-700 mb-1">
+diff --git a/frontend/src/hooks/useRecordingStart.ts b/frontend/src/hooks/useRecordingStart.ts
+index 252e009..30a1135 100644
+--- a/frontend/src/hooks/useRecordingStart.ts
++++ b/frontend/src/hooks/useRecordingStart.ts
+@@ -9,6 +9,7 @@ import Analytics from '@/lib/analytics';
+ import { showRecordingNotification } from '@/lib/recordingNotification';
+ import {
+   getProviderCommands,
++  isRemoteProvider,
+   hasDownloadingModel,
+   type ModelWithStatus,
+ } from '@/lib/transcription-model-readiness';
+@@ -82,6 +83,9 @@ export function useRecordingStart(
+   const checkTranscriptionModelReady = useCallback(async (): Promise<boolean> => {
+     try {
+       const provider = await getTranscriptionProvider();
++      if (isRemoteProvider(provider)) {
++        return true;
++      }
+       const commands = getProviderCommands(provider);
+ 
+       if (commands) {
+diff --git a/frontend/src/hooks/useTranscriptionModels.ts b/frontend/src/hooks/useTranscriptionModels.ts
+index 5b81277..cd6ed34 100644
+--- a/frontend/src/hooks/useTranscriptionModels.ts
++++ b/frontend/src/hooks/useTranscriptionModels.ts
+@@ -8,7 +8,7 @@ export interface RawModelInfo {
+ }
+ 
+ export interface ModelOption {
+-  provider: 'whisper' | 'parakeet';
++  provider: 'whisper' | 'parakeet' | 'openaiCompatible';
+   name: string;
+   displayName: string;
+   size_mb: number;
+@@ -77,6 +77,17 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
+       console.error('Failed to fetch Parakeet models:', err);
+     }
+ 
++    // nixos-transcription patch: the remote OpenAI-compatible model, if it is
++    // the saved provider. The backend reads the base URL and the key itself.
++    if (transcriptModelConfig?.provider === 'openaiCompatible' && transcriptModelConfig.model) {
++      allModels.unshift({
++        provider: 'openaiCompatible',
++        name: transcriptModelConfig.model,
++        displayName: `🌐 Remote: ${transcriptModelConfig.model}`,
++        size_mb: 0,
++      });
++    }
++
+     setAvailableModels(allModels);
+ 
+     // Set default model based on user's saved configuration
+@@ -88,7 +99,8 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
+     const configuredMatch = allModels.find(
+       (m) =>
+         (configuredProvider === 'localWhisper' && m.provider === 'whisper' && m.name === configuredModel) ||
+-        (configuredProvider === 'parakeet' && m.provider === 'parakeet' && m.name === configuredModel)
++        (configuredProvider === 'parakeet' && m.provider === 'parakeet' && m.name === configuredModel) ||
++        (configuredProvider === 'openaiCompatible' && m.provider === 'openaiCompatible' && m.name === configuredModel)
+     );
+ 
+     // Only set default model if user hasn't manually selected one
+diff --git a/frontend/src/lib/transcription-model-readiness.ts b/frontend/src/lib/transcription-model-readiness.ts
+index 8e06ea1..d5c8b9f 100644
+--- a/frontend/src/lib/transcription-model-readiness.ts
++++ b/frontend/src/lib/transcription-model-readiness.ts
+@@ -21,6 +21,15 @@ const PROVIDER_COMMANDS: Record<string, ProviderCommands> = {
+   },
+ };
+ 
++// nixos-transcription patch: providers that run on a remote endpoint. They
++// have no local model to download. The Rust recording command checks that
++// their settings are complete before capture.
++const REMOTE_PROVIDERS = new Set(['openaiCompatible']);
++
++export function isRemoteProvider(provider: string): boolean {
++  return REMOTE_PROVIDERS.has(provider);
++}
++
+ export function getProviderCommands(provider: string): ProviderCommands | null {
+   return PROVIDER_COMMANDS[provider] ?? null;
+ }
