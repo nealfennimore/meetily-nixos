@@ -59,13 +59,14 @@ The patches are in `pkgs/meetily/patches/`, and `package.nix` applies them in th
 | Patch | Task | Change |
 |---|---|---|
 | `0001-openai-compatible-transcription.patch` | M4 | The transcription provider `openaiCompatible` (see "Transcription and summary providers") |
+| `0002-speaker-diarization.patch` | M3 | Speaker identification after the recording (see "Speaker identification") |
 
-The build runs only the tests of the patches: `checkFlags = [ "openai_compatible" ]` selects the tests whose names contain that text. Most upstream tests need audio devices or model files.
+The build runs only the tests of the patches: `checkFlags = [ "openai_compatible" "diarization" ]` selects the tests whose names contain one of these texts. Most upstream tests need audio devices or model files.
 
 To refresh a patch for a new upstream version:
 
 1. Get the new upstream tag in a git checkout, and make a branch from it.
-2. Apply the patch with `git apply --3way pkgs/meetily/patches/0001-openai-compatible-transcription.patch`.
+2. Apply the patches in order with `git apply --3way`, for example `git apply --3way pkgs/meetily/patches/0001-openai-compatible-transcription.patch`. Commit each patch before you apply the next one, because each patch file is a diff against the one before it.
 3. If a part of the patch does not apply, fix that part by hand. The parts are listed in the first lines of the patch.
 4. Keep the first lines of the old patch, and change the base version in them.
 5. Write the new patch with `git add -N . && git diff`, after the first lines.
@@ -86,7 +87,7 @@ Meetily uses the Tauri app data directory for the identifier `com.meetily.ai`.
 
 ## Models download at run time
 
-Meetily downloads its models when you select them in the UI. The package contains no models.
+Meetily downloads its transcription and summary models when you select them in the UI. Only the two speaker identification models are in the Nix store (see "Speaker identification").
 
 - Parakeet (ONNX) from `huggingface.co/istupakov/parakeet-tdt-0.6b-v{2,3}-onnx`.
 - Whisper (GGML) models.
@@ -136,6 +137,37 @@ Other summary providers in the source: OpenAI, Anthropic, Groq, Ollama, OpenRout
 
 Analytics (PostHog) is off by default (`analyticsOptedIn = false`).
 
+## Speaker identification
+
+Patch `0002` adds a local speaker identification pass. Upstream speaker diarization is in the paid Pro edition. This patch is our own code and copies nothing from Pro.
+
+To identify the speakers of a meeting:
+
+1. Open the meeting.
+2. Click **Speakers** above the transcript.
+3. Optional: type the number of speakers. If you leave it empty, the clustering finds the number.
+4. Click **Identify speakers**.
+5. To give a speaker a name, type the name next to the label, then click **Save names**.
+
+How it works:
+
+- The pass decodes the saved recording of the meeting. The recording is the mix of the microphone and the system audio, so your own voice is one of the speakers.
+- sherpa-onnx (from nixpkgs, through its C API) finds the speaker turns. It uses two models: pyannote segmentation 3.0 (MIT) and the 3D-Speaker CAM++ VoxCeleb model (3D-Speaker is Apache-2.0).
+- Each transcript segment gets the speaker with the largest overlap. A segment with no turn within 1 s gets no label.
+- The labels go into `transcripts.speaker`. The transcript, the copied text, and the summary input show them.
+- If two speakers get the same name, they become one speaker.
+
+Limits:
+
+- The automatic speaker count can split one person into two speakers. On the test fixture, the default clustering threshold (0.5) gave a third speaker for some alignments of the audio: a shift of 10 ms, 250 ms, or 500 ms. With the count set to 2, all 12 tested shifts gave the 2 correct speakers. If the automatic count splits a person, type the number of speakers and run again, or give the two labels the same name.
+- A new run replaces all speaker names of the meeting, also the names that you typed.
+- Retranscription (**Enhance**) writes new transcript segments without speakers. Run **Speakers** again after it.
+- The pass runs only when you click the button, not after each recording.
+
+The models are fixed-output fetches from Hugging Face (`pkgs/meetily/diarization-models.nix`). The hashes are the LFS sha256 values from the Hugging Face API. The wrapper sets `MEETILY_DIARIZATION_SEGMENTATION_MODEL` and `MEETILY_DIARIZATION_EMBEDDING_MODEL` to the store paths.
+
+The test `diarization_two_speaker_fixture` runs in the package build. Its fixture (`pkgs/meetily/diarization-fixture.nix`) has two synthetic espeak-ng voices in four turns. The test sets the count to 2. It requires two distinct labels in the order A B A B, and each turn boundary within 1 s of the truth.
+
 ## Audio capture and runtime libraries
 
 | Path | Library | On NixOS |
@@ -151,5 +183,5 @@ The upstream `.deb` declares `libvulkan1`, `libpulse0`, and `libasound2`. This p
 
 - M1: Nix package and home-manager module for Meetily v0.5.0.
 - M2: Enable Meetily on fw16 and connect it to GoModel.
-- M3: Speaker diarization patch.
+- M3: Speaker diarization patch (patch `0002`).
 - M4: OpenAI-compatible transcription provider patch (patch `0001`).

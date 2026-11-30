@@ -27,10 +27,15 @@
   source-sans,
   sqlite,
   webkitgtk_4_1,
+  callPackage,
+  sherpa-onnx,
 }:
 
 let
   pnpm = pnpm_10;
+  # Speaker diarization (patch 0002): models and the test fixture.
+  diarizationModels = callPackage ./diarization-models.nix { };
+  diarizationFixture = callPackage ./diarization-fixture.nix { };
   triple = stdenv.hostPlatform.rust.rustcTarget;
 in
 rustPlatform.buildRustPackage (finalAttrs: {
@@ -126,6 +131,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
     # A transcription provider 'openaiCompatible' that posts each speech chunk
     # to <base URL>/audio/transcriptions, for example on GoModel.
     ./patches/0001-openai-compatible-transcription.patch
+    # Speaker diarization with the sherpa-onnx C API, after the recording.
+    ./patches/0002-speaker-diarization.patch
   ];
 
   postPatch = ''
@@ -189,6 +196,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     libpulseaudio
     librsvg
     onnxruntime
+    sherpa-onnx
     openssl
     sqlite
     webkitgtk_4_1
@@ -204,6 +212,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
     ORT_STRATEGY = "system";
     ORT_LIB_LOCATION = "${lib.getLib onnxruntime}/lib";
     ORT_PREFER_DYNAMIC_LINK = "1";
+    # Patch 0002 links libsherpa-onnx-c-api from here.
+    SHERPA_ONNX_LIB_DIR = "${lib.getLib sherpa-onnx}/lib";
     # Upstream CI sets this for the llama-helper build.
     CMAKE_DISABLE_FIND_PACKAGE_OpenSSL = "TRUE";
   };
@@ -222,11 +232,19 @@ rustPlatform.buildRustPackage (finalAttrs: {
   '';
 
   # Most upstream tests need audio devices and model files. Run only the
-  # tests of the patches: their names contain "openai_compatible". They use a
-  # local fake HTTP server on 127.0.0.1 and an in-memory SQLite database.
+  # tests of the patches: their names contain "openai_compatible" or
+  # "diarization". They use a local fake HTTP server on 127.0.0.1, an
+  # in-memory SQLite database, and the diarization models and fixture.
   doCheck = true;
   cargoTestFlags = [ "--lib" ];
-  checkFlags = [ "openai_compatible" ];
+  checkFlags = [ "openai_compatible" "diarization" ];
+  preCheck = ''
+    export MEETILY_DIARIZATION_SEGMENTATION_MODEL=${diarizationModels.segmentation}
+    export MEETILY_DIARIZATION_EMBEDDING_MODEL=${diarizationModels.embedding}
+    export MEETILY_DIARIZATION_TEST_WAV=${diarizationFixture}/two-speakers.wav
+    export MEETILY_DIARIZATION_TEST_TRUTH=${diarizationFixture}/truth.txt
+    export MEETILY_DIARIZATION_TEST_REQUIRED=1
+  '';
 
   # Keep the app and its two sidecars together outside bin/. Meetily looks
   # for ffmpeg and llama-helper next to its own executable, and bin/ffmpeg
@@ -243,6 +261,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
       "''${gappsWrapperArgs[@]}" \
       --set MEETILY_LLAMA_HELPER $out/libexec/meetily/llama-helper \
       --set MEETILY_TEMPLATES_DIR $out/lib/meetily/templates \
+      --set MEETILY_DIARIZATION_SEGMENTATION_MODEL ${diarizationModels.segmentation} \
+      --set MEETILY_DIARIZATION_EMBEDDING_MODEL ${diarizationModels.embedding} \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ libayatana-appindicator ]}
   '';
 

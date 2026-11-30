@@ -1,0 +1,1175 @@
+nixos-transcription patch 0002: speaker diarization.
+
+Base: Meetily v0.5.0 with patch 0001 applied.
+
+Adds a local speaker identification pass for a saved meeting. It decodes
+the recording, finds the speaker turns with the sherpa-onnx C API (pyannote
+segmentation 3.0 and a speaker embedding model), and writes "Speaker 1",
+"Speaker 2", ... into transcripts.speaker (upstream has the column but does
+not fill it). The user can rename a speaker. Our own code, MIT; nothing from
+Meetily Pro.
+
+- build.rs: if SHERPA_ONNX_LIB_DIR is set, link libsherpa-onnx-c-api and set
+  cfg(sherpa_diarization).
+- New: src/diarization/ (mod.rs, assign.rs, engine.rs) with the commands
+  api_diarize_meeting, api_rename_speaker, api_get_meeting_speakers.
+- models.rs, api.rs, meeting.rs: transcripts carry the speaker.
+- UI: SpeakersDialog.tsx and a Speakers button; the transcript shows the
+  label; copy and summary text include it.
+
+diff --git a/frontend/src-tauri/build.rs b/frontend/src-tauri/build.rs
+index 4b4ede0..f9ad4b2 100644
+--- a/frontend/src-tauri/build.rs
++++ b/frontend/src-tauri/build.rs
+@@ -21,6 +21,17 @@ fn main() {
+     ffmpeg::ensure_ffmpeg_binary();
+     onnxruntime::ensure_onnxruntime_runtime();
+ 
++    // nixos-transcription patch 0002: link the sherpa-onnx C API for speaker
++    // diarization if the build gives its library directory. Without it, the
++    // app builds, and speaker identification reports that it is not set up.
++    println!("cargo:rustc-check-cfg=cfg(sherpa_diarization)");
++    println!("cargo:rerun-if-env-changed=SHERPA_ONNX_LIB_DIR");
++    if let Ok(dir) = std::env::var("SHERPA_ONNX_LIB_DIR") {
++        println!("cargo:rustc-link-search=native={}", dir);
++        println!("cargo:rustc-link-lib=dylib=sherpa-onnx-c-api");
++        println!("cargo:rustc-cfg=sherpa_diarization");
++    }
++
+     tauri_build::build()
+ }
+ 
+diff --git a/frontend/src-tauri/src/api/api.rs b/frontend/src-tauri/src/api/api.rs
+index ee8dc3a..4eb8a7f 100644
+--- a/frontend/src-tauri/src/api/api.rs
++++ b/frontend/src-tauri/src/api/api.rs
+@@ -143,6 +143,9 @@ pub struct MeetingTranscript {
+     pub audio_end_time: Option<f64>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub duration: Option<f64>,
++    // nixos-transcription patch 0002: speaker label.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub speaker: Option<String>,
+ }
+ 
+ /// Meeting metadata without transcripts (for pagination)
+@@ -912,6 +915,7 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
+                     audio_start_time: t.audio_start_time,
+                     audio_end_time: t.audio_end_time,
+                     duration: t.duration,
++                    speaker: t.speaker,
+                 })
+                 .collect::<Vec<_>>();
+ 
+diff --git a/frontend/src-tauri/src/audio/retranscription.rs b/frontend/src-tauri/src/audio/retranscription.rs
+index 43070f1..8e8b229 100644
+--- a/frontend/src-tauri/src/audio/retranscription.rs
++++ b/frontend/src-tauri/src/audio/retranscription.rs
+@@ -139,7 +139,7 @@ pub async fn start_retranscription<R: Runtime>(
+ 
+ /// Find audio file in meeting folder
+ /// Tries common names first, then scans for any file with an audio extension
+-fn find_audio_file(folder: &Path) -> Result<PathBuf> {
++pub(crate) fn find_audio_file(folder: &Path) -> Result<PathBuf> {
+     let candidates = [
+         "audio.mp4", "audio.m4a", "audio.wav", "audio.mp3",
+         "audio.flac", "audio.ogg", "recording.mp4",
+diff --git a/frontend/src-tauri/src/database/models.rs b/frontend/src-tauri/src/database/models.rs
+index cf44d72..cb2428d 100644
+--- a/frontend/src-tauri/src/database/models.rs
++++ b/frontend/src-tauri/src/database/models.rs
+@@ -35,6 +35,10 @@ pub struct Transcript {
+     pub audio_start_time: Option<f64>,
+     pub audio_end_time: Option<f64>,
+     pub duration: Option<f64>,
++    // nixos-transcription patch 0002: the speaker label ("Speaker 1" or a
++    // name). Upstream added the column but does not fill it.
++    #[sqlx(default)]
++    pub speaker: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+diff --git a/frontend/src-tauri/src/database/repositories/meeting.rs b/frontend/src-tauri/src/database/repositories/meeting.rs
+index c8f18d4..3522c4c 100644
+--- a/frontend/src-tauri/src/database/repositories/meeting.rs
++++ b/frontend/src-tauri/src/database/repositories/meeting.rs
+@@ -92,6 +92,7 @@ impl MeetingsRepository {
+                     audio_start_time: t.audio_start_time,
+                     audio_end_time: t.audio_end_time,
+                     duration: t.duration,
++                    speaker: t.speaker,
+                 })
+                 .collect::<Vec<_>>();
+ 
+diff --git a/frontend/src-tauri/src/diarization/assign.rs b/frontend/src-tauri/src/diarization/assign.rs
+new file mode 100644
+index 0000000..bfa4ddb
+--- /dev/null
++++ b/frontend/src-tauri/src/diarization/assign.rs
+@@ -0,0 +1,142 @@
++// diarization/assign.rs
++//
++// nixos-transcription patch 0002: map diarization turns onto transcript
++// segments. This file has no engine code, so its tests run everywhere.
++
++/// One turn of one speaker, in seconds from the start of the recording.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct SpeakerTurn {
++    pub start: f64,
++    pub end: f64,
++    /// Cluster id from the engine, or the 1-based number after `renumber`.
++    pub speaker: i32,
++}
++
++/// A transcript segment that does not overlap a turn gets the nearest turn,
++/// but only if that turn is at most this many seconds away.
++pub const MAX_GAP_SECONDS: f64 = 1.0;
++
++/// The label that the transcript shows for speaker number `n` (1-based).
++pub fn speaker_label(n: i32) -> String {
++    format!("Speaker {}", n)
++}
++
++/// Renumber the engine cluster ids by first appearance: the first speaker
++/// that talks is 1, the next new speaker is 2, and so on. The engine ids are
++/// not contiguous (for example 0 and 3).
++pub fn renumber(turns: &[SpeakerTurn]) -> Vec<SpeakerTurn> {
++    let mut sorted: Vec<SpeakerTurn> = turns.to_vec();
++    sorted.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
++    let mut seen: Vec<i32> = Vec::new();
++    sorted
++        .into_iter()
++        .map(|t| {
++            let n = match seen.iter().position(|&s| s == t.speaker) {
++                Some(i) => i as i32 + 1,
++                None => {
++                    seen.push(t.speaker);
++                    seen.len() as i32
++                }
++            };
++            SpeakerTurn { speaker: n, ..t }
++        })
++        .collect()
++}
++
++fn overlap(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> f64 {
++    (a_end.min(b_end) - a_start.max(b_start)).max(0.0)
++}
++
++fn distance(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> f64 {
++    if a_end < b_start {
++        b_start - a_end
++    } else if b_end < a_start {
++        a_start - b_end
++    } else {
++        0.0
++    }
++}
++
++/// For each transcript segment `(start, end)`, return the speaker of the turn
++/// with the largest overlap. Overlaps of the same speaker add up. If no turn
++/// overlaps, return the speaker of the nearest turn within `max_gap` seconds.
++/// Otherwise return None.
++pub fn assign(segments: &[(f64, f64)], turns: &[SpeakerTurn], max_gap: f64) -> Vec<Option<i32>> {
++    segments
++        .iter()
++        .map(|&(s, e)| {
++            let (s, e) = if e < s { (e, s) } else { (s, e) };
++            let mut totals: Vec<(i32, f64)> = Vec::new();
++            for t in turns {
++                let o = overlap(s, e, t.start, t.end);
++                if o > 0.0 {
++                    match totals.iter_mut().find(|(sp, _)| *sp == t.speaker) {
++                        Some((_, total)) => *total += o,
++                        None => totals.push((t.speaker, o)),
++                    }
++                }
++            }
++            // On a tie, the speaker whose turn comes first wins.
++            let mut best: Option<(i32, f64)> = None;
++            for &(speaker, total) in &totals {
++                if best.map_or(true, |(_, b)| total > b) {
++                    best = Some((speaker, total));
++                }
++            }
++            if let Some((speaker, _)) = best {
++                return Some(speaker);
++            }
++            turns
++                .iter()
++                .map(|t| (t.speaker, distance(s, e, t.start, t.end)))
++                .filter(|&(_, d)| d <= max_gap)
++                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
++                .map(|(speaker, _)| speaker)
++        })
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn turn(start: f64, end: f64, speaker: i32) -> SpeakerTurn {
++        SpeakerTurn { start, end, speaker }
++    }
++
++    #[test]
++    fn diarization_renumber_by_first_appearance() {
++        let turns = [turn(10.0, 20.0, 3), turn(0.0, 9.0, 0), turn(21.0, 30.0, 0), turn(31.0, 40.0, 7)];
++        let r = renumber(&turns);
++        let ids: Vec<i32> = r.iter().map(|t| t.speaker).collect();
++        assert_eq!(ids, vec![1, 2, 1, 3]);
++        assert_eq!(r[0].start, 0.0);
++    }
++
++    #[test]
++    fn diarization_assign_largest_overlap_wins() {
++        let turns = [turn(0.0, 10.0, 1), turn(10.0, 20.0, 2)];
++        let got = assign(&[(2.0, 8.0), (8.0, 15.0), (9.0, 11.0), (12.0, 19.0)], &turns, MAX_GAP_SECONDS);
++        // 9..11 overlaps 1 s with each speaker: the first maximum wins.
++        assert_eq!(got, vec![Some(1), Some(2), Some(1), Some(2)]);
++    }
++
++    #[test]
++    fn diarization_assign_sums_overlaps_of_one_speaker() {
++        // Speaker 1 has 2 s in two turns, speaker 2 has 1.5 s in one turn.
++        let turns = [turn(0.0, 1.0, 1), turn(1.0, 2.5, 2), turn(2.5, 3.5, 1)];
++        assert_eq!(assign(&[(0.0, 3.5)], &turns, MAX_GAP_SECONDS), vec![Some(1)]);
++    }
++
++    #[test]
++    fn diarization_assign_gap_uses_nearest_turn_or_none() {
++        let turns = [turn(0.0, 5.0, 1), turn(8.0, 12.0, 2)];
++        let got = assign(&[(5.3, 5.8), (7.5, 7.9), (20.0, 21.0)], &turns, MAX_GAP_SECONDS);
++        assert_eq!(got, vec![Some(1), Some(2), None]);
++    }
++
++    #[test]
++    fn diarization_assign_without_turns_is_none() {
++        assert_eq!(assign(&[(0.0, 1.0)], &[], MAX_GAP_SECONDS), vec![None]);
++    }
++}
+diff --git a/frontend/src-tauri/src/diarization/engine.rs b/frontend/src-tauri/src/diarization/engine.rs
+new file mode 100644
+index 0000000..bb68e78
+--- /dev/null
++++ b/frontend/src-tauri/src/diarization/engine.rs
+@@ -0,0 +1,158 @@
++// diarization/engine.rs
++//
++// nixos-transcription patch 0002: offline speaker diarization through the
++// C API of sherpa-onnx (libsherpa-onnx-c-api). The structs below copy the
++// layout of sherpa-onnx/c-api/c-api.h of sherpa-onnx 1.13.8. If the
++// sherpa-onnx version changes, compare them with the new header.
++
++use super::assign::SpeakerTurn;
++use std::ffi::{c_char, c_void, CString};
++
++#[repr(C)]
++struct PyannoteModelConfig {
++    model: *const c_char,
++    window_shift_ratio: f32,
++}
++
++#[repr(C)]
++struct SegmentationModelConfig {
++    pyannote: PyannoteModelConfig,
++    num_threads: i32,
++    debug: i32,
++    provider: *const c_char,
++}
++
++#[repr(C)]
++struct EmbeddingExtractorConfig {
++    model: *const c_char,
++    num_threads: i32,
++    debug: i32,
++    provider: *const c_char,
++}
++
++#[repr(C)]
++struct FastClusteringConfig {
++    num_clusters: i32,
++    threshold: f32,
++    compute_confidence: i32,
++}
++
++#[repr(C)]
++struct DiarizationConfig {
++    segmentation: SegmentationModelConfig,
++    embedding: EmbeddingExtractorConfig,
++    clustering: FastClusteringConfig,
++    min_duration_on: f32,
++    min_duration_off: f32,
++}
++
++#[repr(C)]
++struct Segment {
++    start: f32,
++    end: f32,
++    speaker: i32,
++    confidence: f32,
++}
++
++extern "C" {
++    fn SherpaOnnxCreateOfflineSpeakerDiarization(config: *const DiarizationConfig) -> *const c_void;
++    fn SherpaOnnxDestroyOfflineSpeakerDiarization(sd: *const c_void);
++    fn SherpaOnnxOfflineSpeakerDiarizationGetSampleRate(sd: *const c_void) -> i32;
++    fn SherpaOnnxOfflineSpeakerDiarizationProcess(
++        sd: *const c_void,
++        samples: *const f32,
++        n: i32,
++    ) -> *const c_void;
++    fn SherpaOnnxOfflineSpeakerDiarizationDestroyResult(r: *const c_void);
++    fn SherpaOnnxOfflineSpeakerDiarizationResultGetNumSegments(r: *const c_void) -> i32;
++    fn SherpaOnnxOfflineSpeakerDiarizationResultSortByStartTime(r: *const c_void) -> *const Segment;
++    fn SherpaOnnxOfflineSpeakerDiarizationDestroySegment(s: *const Segment);
++}
++
++/// The values of the sherpa-onnx command line tool.
++const CLUSTER_THRESHOLD: f32 = 0.5;
++const MIN_DURATION_ON: f32 = 0.3;
++const MIN_DURATION_OFF: f32 = 0.5;
++
++/// Diarize 16 kHz mono samples. `num_speakers` > 0 fixes the number of
++/// speakers; otherwise the clustering threshold decides.
++pub fn diarize(
++    segmentation_model: &str,
++    embedding_model: &str,
++    samples: &[f32],
++    num_speakers: Option<i32>,
++) -> Result<Vec<SpeakerTurn>, String> {
++    let n = i32::try_from(samples.len())
++        .map_err(|_| "The recording is too long for speaker diarization".to_string())?;
++    let seg = CString::new(segmentation_model).map_err(|e| e.to_string())?;
++    let emb = CString::new(embedding_model).map_err(|e| e.to_string())?;
++    let cpu = CString::new("cpu").unwrap();
++    let threads = std::thread::available_parallelism()
++        .map(|n| n.get().min(4) as i32)
++        .unwrap_or(1);
++
++    let config = DiarizationConfig {
++        segmentation: SegmentationModelConfig {
++            pyannote: PyannoteModelConfig {
++                model: seg.as_ptr(),
++                window_shift_ratio: 0.0, // default 0.1
++            },
++            num_threads: threads,
++            debug: 0,
++            provider: cpu.as_ptr(),
++        },
++        embedding: EmbeddingExtractorConfig {
++            model: emb.as_ptr(),
++            num_threads: threads,
++            debug: 0,
++            provider: cpu.as_ptr(),
++        },
++        clustering: FastClusteringConfig {
++            num_clusters: num_speakers.filter(|&k| k > 0).unwrap_or(-1),
++            threshold: CLUSTER_THRESHOLD,
++            compute_confidence: 0,
++        },
++        min_duration_on: MIN_DURATION_ON,
++        min_duration_off: MIN_DURATION_OFF,
++    };
++
++    // SAFETY: `config` and the strings it points to live until the end of
++    // this function. Each handle that sherpa-onnx returns is freed once.
++    unsafe {
++        let sd = SherpaOnnxCreateOfflineSpeakerDiarization(&config);
++        if sd.is_null() {
++            return Err(format!(
++                "Failed to load the speaker diarization models ({}, {})",
++                segmentation_model, embedding_model
++            ));
++        }
++        let rate = SherpaOnnxOfflineSpeakerDiarizationGetSampleRate(sd);
++        if rate != 16_000 {
++            SherpaOnnxDestroyOfflineSpeakerDiarization(sd);
++            return Err(format!("The diarization models expect {} Hz, not 16000 Hz", rate));
++        }
++        let result = SherpaOnnxOfflineSpeakerDiarizationProcess(sd, samples.as_ptr(), n);
++        if result.is_null() {
++            SherpaOnnxDestroyOfflineSpeakerDiarization(sd);
++            return Err("Speaker diarization failed".to_string());
++        }
++        let count = SherpaOnnxOfflineSpeakerDiarizationResultGetNumSegments(result).max(0) as usize;
++        let mut turns = Vec::with_capacity(count);
++        if count > 0 {
++            let segs = SherpaOnnxOfflineSpeakerDiarizationResultSortByStartTime(result);
++            if !segs.is_null() {
++                for s in std::slice::from_raw_parts(segs, count) {
++                    turns.push(SpeakerTurn {
++                        start: s.start as f64,
++                        end: s.end as f64,
++                        speaker: s.speaker,
++                    });
++                }
++                SherpaOnnxOfflineSpeakerDiarizationDestroySegment(segs);
++            }
++        }
++        SherpaOnnxOfflineSpeakerDiarizationDestroyResult(result);
++        SherpaOnnxDestroyOfflineSpeakerDiarization(sd);
++        Ok(turns)
++    }
++}
+diff --git a/frontend/src-tauri/src/diarization/mod.rs b/frontend/src-tauri/src/diarization/mod.rs
+new file mode 100644
+index 0000000..b4e10c2
+--- /dev/null
++++ b/frontend/src-tauri/src/diarization/mod.rs
+@@ -0,0 +1,385 @@
++// diarization/mod.rs
++//
++// nixos-transcription patch 0002: speaker diarization after the recording.
++// This code is not in upstream Meetily and copies nothing from Meetily Pro.
++//
++// The pass reads the saved recording of a meeting (the mixed microphone and
++// system audio), finds the speaker turns with sherpa-onnx (pyannote
++// segmentation 3.0 and a speaker embedding model), and writes "Speaker 1",
++// "Speaker 2", ... into `transcripts.speaker`. The user can rename a label.
++//
++// The package sets the model paths in the environment:
++//   MEETILY_DIARIZATION_SEGMENTATION_MODEL
++//   MEETILY_DIARIZATION_EMBEDDING_MODEL
++
++pub mod assign;
++#[cfg(sherpa_diarization)]
++mod engine;
++
++use assign::{SpeakerTurn, MAX_GAP_SECONDS};
++use log::info;
++use serde::Serialize;
++use sqlx::SqlitePool;
++use std::path::Path;
++
++pub const SEGMENTATION_MODEL_ENV: &str = "MEETILY_DIARIZATION_SEGMENTATION_MODEL";
++pub const EMBEDDING_MODEL_ENV: &str = "MEETILY_DIARIZATION_EMBEDDING_MODEL";
++
++/// The result that the UI shows after a diarization pass.
++#[derive(Debug, Clone, Serialize, PartialEq)]
++pub struct DiarizationSummary {
++    pub speakers: Vec<String>,
++    pub labeled_segments: usize,
++    pub total_segments: usize,
++}
++
++fn model_path(var: &str) -> Result<String, String> {
++    let path = std::env::var(var).map_err(|_| {
++        format!("Speaker identification is not set up: the environment variable {} is not set", var)
++    })?;
++    if !Path::new(&path).is_file() {
++        return Err(format!("The speaker identification model {} does not exist", path));
++    }
++    Ok(path)
++}
++
++/// Diarize 16 kHz mono samples. Returns turns with speakers numbered from 1
++/// in order of first appearance.
++pub fn diarize_samples(samples: &[f32], num_speakers: Option<i32>) -> Result<Vec<SpeakerTurn>, String> {
++    #[cfg(sherpa_diarization)]
++    {
++        let seg = model_path(SEGMENTATION_MODEL_ENV)?;
++        let emb = model_path(EMBEDDING_MODEL_ENV)?;
++        let turns = engine::diarize(&seg, &emb, samples, num_speakers)?;
++        Ok(assign::renumber(&turns))
++    }
++    #[cfg(not(sherpa_diarization))]
++    {
++        let _ = (samples, num_speakers, model_path);
++        Err("This build of Meetily has no speaker identification".to_string())
++    }
++}
++
++/// Decode an audio file and diarize it.
++pub fn diarize_file(path: &Path, num_speakers: Option<i32>) -> Result<Vec<SpeakerTurn>, String> {
++    let decoded = crate::audio::decoder::decode_audio_file(path)
++        .map_err(|e| format!("Failed to decode {}: {}", path.display(), e))?;
++    let samples = decoded.to_whisper_format();
++    info!(
++        "Speaker identification: {:.1} s of audio from {}",
++        samples.len() as f64 / 16_000.0,
++        path.display()
++    );
++    diarize_samples(&samples, num_speakers)
++}
++
++/// Write the speaker label of each transcript segment of a meeting. A
++/// segment without a matching turn gets no label (NULL).
++pub async fn apply_speakers(
++    pool: &SqlitePool,
++    meeting_id: &str,
++    turns: &[SpeakerTurn],
++) -> Result<DiarizationSummary, sqlx::Error> {
++    let rows: Vec<(String, Option<f64>, Option<f64>)> = sqlx::query_as(
++        "SELECT id, audio_start_time, audio_end_time FROM transcripts WHERE meeting_id = ?",
++    )
++    .bind(meeting_id)
++    .fetch_all(pool)
++    .await?;
++
++    let intervals: Vec<(f64, f64)> = rows
++        .iter()
++        .map(|(_, s, e)| {
++            let s = s.unwrap_or(f64::NAN);
++            (s, e.unwrap_or(s))
++        })
++        .collect();
++    let speakers = assign::assign(&intervals, turns, MAX_GAP_SECONDS);
++
++    let mut tx = pool.begin().await?;
++    let mut labeled = 0;
++    let mut used: Vec<i32> = Vec::new();
++    for ((id, start, _), speaker) in rows.iter().zip(speakers) {
++        // A segment without a time cannot be matched.
++        let speaker = if start.is_some() { speaker } else { None };
++        if let Some(n) = speaker {
++            labeled += 1;
++            if !used.contains(&n) {
++                used.push(n);
++            }
++        }
++        sqlx::query("UPDATE transcripts SET speaker = ? WHERE id = ?")
++            .bind(speaker.map(assign::speaker_label))
++            .bind(id)
++            .execute(&mut *tx)
++            .await?;
++    }
++    tx.commit().await?;
++    used.sort();
++    Ok(DiarizationSummary {
++        speakers: used.into_iter().map(assign::speaker_label).collect(),
++        labeled_segments: labeled,
++        total_segments: rows.len(),
++    })
++}
++
++/// Rename a speaker in one meeting. If `new_name` is already the name of
++/// another speaker, the two speakers become one. Returns the number of
++/// changed segments.
++pub async fn rename_speaker(
++    pool: &SqlitePool,
++    meeting_id: &str,
++    old_name: &str,
++    new_name: &str,
++) -> Result<u64, String> {
++    let new_name = new_name.trim();
++    if new_name.is_empty() {
++        return Err("The speaker name must not be empty".to_string());
++    }
++    if new_name.chars().count() > 100 {
++        return Err("The speaker name must have at most 100 characters".to_string());
++    }
++    let result = sqlx::query("UPDATE transcripts SET speaker = ? WHERE meeting_id = ? AND speaker = ?")
++        .bind(new_name)
++        .bind(meeting_id)
++        .bind(old_name)
++        .execute(pool)
++        .await
++        .map_err(|e| e.to_string())?;
++    Ok(result.rows_affected())
++}
++
++/// The speaker names of a meeting, in order of first appearance.
++pub async fn meeting_speakers(pool: &SqlitePool, meeting_id: &str) -> Result<Vec<String>, sqlx::Error> {
++    let rows: Vec<(String,)> = sqlx::query_as(
++        "SELECT speaker FROM transcripts
++         WHERE meeting_id = ? AND speaker IS NOT NULL
++         GROUP BY speaker
++         ORDER BY MIN(COALESCE(audio_start_time, 0))",
++    )
++    .bind(meeting_id)
++    .fetch_all(pool)
++    .await?;
++    Ok(rows.into_iter().map(|(s,)| s).collect())
++}
++
++/// Identify the speakers of a saved meeting.
++pub async fn diarize_meeting(
++    pool: &SqlitePool,
++    meeting_id: &str,
++    num_speakers: Option<i32>,
++) -> Result<DiarizationSummary, String> {
++    let folder: Option<(Option<String>,)> = sqlx::query_as("SELECT folder_path FROM meetings WHERE id = ?")
++        .bind(meeting_id)
++        .fetch_optional(pool)
++        .await
++        .map_err(|e| e.to_string())?;
++    let folder = folder
++        .and_then(|(f,)| f)
++        .filter(|f| !f.trim().is_empty())
++        .ok_or_else(|| "This meeting has no recording folder".to_string())?;
++    let audio = crate::audio::retranscription::find_audio_file(Path::new(&folder))
++        .map_err(|e| e.to_string())?;
++
++    let turns = tokio::task::spawn_blocking(move || diarize_file(&audio, num_speakers))
++        .await
++        .map_err(|e| format!("The speaker identification task failed: {}", e))??;
++    let summary = apply_speakers(pool, meeting_id, &turns)
++        .await
++        .map_err(|e| e.to_string())?;
++    info!(
++        "Speaker identification for meeting {}: {} speakers, {} of {} segments labeled",
++        meeting_id,
++        summary.speakers.len(),
++        summary.labeled_segments,
++        summary.total_segments
++    );
++    Ok(summary)
++}
++
++#[tauri::command]
++pub async fn api_diarize_meeting(
++    state: tauri::State<'_, crate::state::AppState>,
++    meeting_id: String,
++    num_speakers: Option<i32>,
++) -> Result<DiarizationSummary, String> {
++    diarize_meeting(state.db_manager.pool(), &meeting_id, num_speakers).await
++}
++
++#[tauri::command]
++pub async fn api_rename_speaker(
++    state: tauri::State<'_, crate::state::AppState>,
++    meeting_id: String,
++    old_name: String,
++    new_name: String,
++) -> Result<u64, String> {
++    rename_speaker(state.db_manager.pool(), &meeting_id, &old_name, &new_name).await
++}
++
++#[tauri::command]
++pub async fn api_get_meeting_speakers(
++    state: tauri::State<'_, crate::state::AppState>,
++    meeting_id: String,
++) -> Result<Vec<String>, String> {
++    meeting_speakers(state.db_manager.pool(), &meeting_id)
++        .await
++        .map_err(|e| e.to_string())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::assign::SpeakerTurn;
++    use super::*;
++    use sqlx::sqlite::SqlitePoolOptions;
++
++    async fn migrated_pool() -> SqlitePool {
++        let pool = SqlitePoolOptions::new()
++            .max_connections(1)
++            .connect("sqlite::memory:")
++            .await
++            .unwrap();
++        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
++        pool
++    }
++
++    async fn insert_meeting(pool: &SqlitePool, id: &str, segments: &[(&str, Option<f64>, Option<f64>)]) {
++        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES (?, 't', 'now', 'now')")
++            .bind(id)
++            .execute(pool)
++            .await
++            .unwrap();
++        for (seg_id, s, e) in segments {
++            sqlx::query(
++                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time)
++                 VALUES (?, ?, 'text', 'now', ?, ?)",
++            )
++            .bind(seg_id)
++            .bind(id)
++            .bind(s)
++            .bind(e)
++            .execute(pool)
++            .await
++            .unwrap();
++        }
++    }
++
++    async fn speaker_of(pool: &SqlitePool, id: &str) -> Option<String> {
++        sqlx::query_scalar("SELECT speaker FROM transcripts WHERE id = ?")
++            .bind(id)
++            .fetch_one(pool)
++            .await
++            .unwrap()
++    }
++
++    fn turn(start: f64, end: f64, speaker: i32) -> SpeakerTurn {
++        SpeakerTurn { start, end, speaker }
++    }
++
++    #[tokio::test]
++    async fn diarization_apply_and_rename_in_the_database() {
++        let pool = migrated_pool().await;
++        insert_meeting(
++            &pool,
++            "m1",
++            &[("a", Some(0.5), Some(4.0)), ("b", Some(5.0), Some(9.0)), ("c", None, None), ("d", Some(50.0), Some(51.0))],
++        )
++        .await;
++        insert_meeting(&pool, "m2", &[("x", Some(0.5), Some(4.0))]).await;
++
++        let turns = [turn(0.0, 4.5, 1), turn(4.5, 10.0, 2)];
++        let summary = apply_speakers(&pool, "m1", &turns).await.unwrap();
++        assert_eq!(summary.speakers, vec!["Speaker 1", "Speaker 2"]);
++        assert_eq!(summary.labeled_segments, 2);
++        assert_eq!(summary.total_segments, 4);
++        assert_eq!(speaker_of(&pool, "a").await.as_deref(), Some("Speaker 1"));
++        assert_eq!(speaker_of(&pool, "b").await.as_deref(), Some("Speaker 2"));
++        assert_eq!(speaker_of(&pool, "c").await, None);
++        assert_eq!(speaker_of(&pool, "d").await, None);
++        // Another meeting does not change.
++        assert_eq!(speaker_of(&pool, "x").await, None);
++
++        assert_eq!(meeting_speakers(&pool, "m1").await.unwrap(), vec!["Speaker 1", "Speaker 2"]);
++        assert_eq!(rename_speaker(&pool, "m1", "Speaker 2", "  Alice ").await.unwrap(), 1);
++        assert_eq!(speaker_of(&pool, "b").await.as_deref(), Some("Alice"));
++        assert!(rename_speaker(&pool, "m1", "Alice", "   ").await.is_err());
++        assert_eq!(meeting_speakers(&pool, "m1").await.unwrap(), vec!["Speaker 1", "Alice"]);
++
++        // A second pass replaces the old labels, renamed or not.
++        let summary = apply_speakers(&pool, "m1", &[turn(0.0, 10.0, 1)]).await.unwrap();
++        assert_eq!(summary.speakers, vec!["Speaker 1"]);
++        assert_eq!(speaker_of(&pool, "b").await.as_deref(), Some("Speaker 1"));
++    }
++
++    /// Acceptance test of M3: a recording with two speakers gives two
++    /// distinct labels, with turn boundaries within 1 s of the truth.
++    ///
++    /// The package build sets the model paths and these variables:
++    ///   MEETILY_DIARIZATION_TEST_WAV    16 kHz WAV with four turns A B A B
++    ///   MEETILY_DIARIZATION_TEST_TRUTH  lines "<name> <start> <end>"
++    ///   MEETILY_DIARIZATION_TEST_REQUIRED=1 makes missing inputs a failure.
++    #[tokio::test]
++    async fn diarization_two_speaker_fixture() {
++        let (wav, truth) = match (
++            std::env::var("MEETILY_DIARIZATION_TEST_WAV"),
++            std::env::var("MEETILY_DIARIZATION_TEST_TRUTH"),
++        ) {
++            (Ok(w), Ok(t)) => (w, t),
++            _ => {
++                assert!(
++                    std::env::var("MEETILY_DIARIZATION_TEST_REQUIRED").is_err(),
++                    "MEETILY_DIARIZATION_TEST_WAV and MEETILY_DIARIZATION_TEST_TRUTH must be set"
++                );
++                eprintln!("skipped: no diarization fixture");
++                return;
++            }
++        };
++        let truth: Vec<(String, f64, f64)> = std::fs::read_to_string(&truth)
++            .unwrap()
++            .lines()
++            .filter(|l| !l.trim().is_empty())
++            .map(|l| {
++                let f: Vec<&str> = l.split_whitespace().collect();
++                (f[0].to_string(), f[1].parse().unwrap(), f[2].parse().unwrap())
++            })
++            .collect();
++        assert_eq!(truth.len(), 4, "the fixture has four turns");
++
++        // The number of speakers is given, as a user can type it in the
++        // Speakers dialog. The automatic count is not tested here: on this
++        // fixture, the default clustering threshold splits voice B into two
++        // clusters for some sample alignments (see the README of the package).
++        let turns = diarize_file(Path::new(&wav), Some(2)).unwrap();
++        eprintln!("diarization turns: {:?}", turns);
++        let distinct: std::collections::BTreeSet<i32> = turns.iter().map(|t| t.speaker).collect();
++        assert_eq!(distinct.len(), 2, "two speakers: {:?}", turns);
++
++        // Each true turn matches one diarized turn within 1 s at both ends.
++        let mut matched: Vec<i32> = Vec::new();
++        for (name, start, end) in &truth {
++            let t = turns
++                .iter()
++                .find(|t| (t.start - start).abs() <= 1.0 && (t.end - end).abs() <= 1.0)
++                .unwrap_or_else(|| panic!("no turn within 1 s of {} {}..{}: {:?}", name, start, end, turns));
++            matched.push(t.speaker);
++        }
++        assert_eq!(matched, vec![1, 2, 1, 2], "speakers alternate A B A B");
++
++        // The transcript segments of those turns get the two labels.
++        let pool = migrated_pool().await;
++        let segs: Vec<(String, Option<f64>, Option<f64>)> = truth
++            .iter()
++            .map(|(n, s, e)| (n.clone(), Some(*s), Some(*e)))
++            .collect();
++        let refs: Vec<(&str, Option<f64>, Option<f64>)> =
++            segs.iter().map(|(n, s, e)| (n.as_str(), *s, *e)).collect();
++        insert_meeting(&pool, "fixture", &refs).await;
++        let summary = apply_speakers(&pool, "fixture", &turns).await.unwrap();
++        assert_eq!(summary.speakers, vec!["Speaker 1", "Speaker 2"]);
++        assert_eq!(summary.labeled_segments, 4);
++        let a = speaker_of(&pool, &truth[0].0).await;
++        let b = speaker_of(&pool, &truth[1].0).await;
++        assert_ne!(a, b);
++        assert_eq!(speaker_of(&pool, &truth[2].0).await, a);
++        assert_eq!(speaker_of(&pool, &truth[3].0).await, b);
++    }
++}
+diff --git a/frontend/src-tauri/src/lib.rs b/frontend/src-tauri/src/lib.rs
+index 43df0ef..bbb0252 100644
+--- a/frontend/src-tauri/src/lib.rs
++++ b/frontend/src-tauri/src/lib.rs
+@@ -42,6 +42,8 @@ pub mod audio;
+ pub mod config;
+ pub mod console_utils;
+ pub mod database;
++// nixos-transcription patch 0002: speaker diarization.
++pub mod diarization;
+ pub mod doodle;
+ pub mod notifications;
+ pub mod ollama;
+@@ -945,6 +947,10 @@ pub fn run() {
+             audio::retranscription::start_retranscription_command,
+             audio::retranscription::cancel_retranscription_command,
+             audio::retranscription::is_retranscription_in_progress_command,
++            // nixos-transcription patch 0002: speaker diarization
++            diarization::api_diarize_meeting,
++            diarization::api_rename_speaker,
++            diarization::api_get_meeting_speakers,
+             // Import audio commands
+             audio::import::select_and_validate_audio_command,
+             audio::import::validate_audio_file_command,
+diff --git a/frontend/src/components/MeetingDetails/SpeakersDialog.tsx b/frontend/src/components/MeetingDetails/SpeakersDialog.tsx
+new file mode 100644
+index 0000000..cff6833
+--- /dev/null
++++ b/frontend/src/components/MeetingDetails/SpeakersDialog.tsx
+@@ -0,0 +1,168 @@
++// nixos-transcription patch 0002: identify and rename the speakers of a
++// meeting. The pass runs locally with sherpa-onnx on the saved recording.
++import React, { useCallback, useEffect, useState } from 'react';
++import { Loader2, Users } from 'lucide-react';
++import {
++  Dialog,
++  DialogContent,
++  DialogDescription,
++  DialogFooter,
++  DialogHeader,
++  DialogTitle,
++} from '../ui/dialog';
++import { Button } from '../ui/button';
++import { Input } from '../ui/input';
++import { Label } from '../ui/label';
++import { invoke } from '@tauri-apps/api/core';
++import { toast } from 'sonner';
++
++interface DiarizationSummary {
++  speakers: string[];
++  labeled_segments: number;
++  total_segments: number;
++}
++
++interface SpeakersDialogProps {
++  open: boolean;
++  onOpenChange: (open: boolean) => void;
++  meetingId: string;
++  onChanged?: () => Promise<void> | void;
++}
++
++export function SpeakersDialog({ open, onOpenChange, meetingId, onChanged }: SpeakersDialogProps) {
++  const [speakers, setSpeakers] = useState<string[]>([]);
++  const [names, setNames] = useState<Record<string, string>>({});
++  const [numSpeakers, setNumSpeakers] = useState<string>('');
++  const [running, setRunning] = useState(false);
++  const [saving, setSaving] = useState(false);
++
++  const loadSpeakers = useCallback(async () => {
++    try {
++      const list = await invoke<string[]>('api_get_meeting_speakers', { meetingId });
++      setSpeakers(list);
++      setNames(Object.fromEntries(list.map((s) => [s, s])));
++    } catch (error) {
++      console.error('Failed to load the speakers:', error);
++    }
++  }, [meetingId]);
++
++  useEffect(() => {
++    if (open) {
++      loadSpeakers();
++    }
++  }, [open, loadSpeakers]);
++
++  const parsedCount = numSpeakers.trim() === '' ? null : Number.parseInt(numSpeakers, 10);
++  const countIsValid = parsedCount === null || (Number.isInteger(parsedCount) && parsedCount >= 1 && parsedCount <= 20);
++
++  const identify = async () => {
++    setRunning(true);
++    try {
++      const summary = await invoke<DiarizationSummary>('api_diarize_meeting', {
++        meetingId,
++        numSpeakers: parsedCount,
++      });
++      toast.success(`Found ${summary.speakers.length} speaker(s)`, {
++        description: `${summary.labeled_segments} of ${summary.total_segments} segments have a speaker.`,
++      });
++      await loadSpeakers();
++      await onChanged?.();
++    } catch (error) {
++      console.error('Speaker identification failed:', error);
++      toast.error('Speaker identification failed', { description: String(error) });
++    } finally {
++      setRunning(false);
++    }
++  };
++
++  const saveNames = async () => {
++    setSaving(true);
++    try {
++      for (const oldName of speakers) {
++        const newName = (names[oldName] ?? '').trim();
++        if (newName && newName !== oldName) {
++          await invoke('api_rename_speaker', { meetingId, oldName, newName });
++        }
++      }
++      toast.success('Speaker names saved');
++      await loadSpeakers();
++      await onChanged?.();
++    } catch (error) {
++      console.error('Failed to rename a speaker:', error);
++      toast.error('Failed to rename a speaker', { description: String(error) });
++    } finally {
++      setSaving(false);
++    }
++  };
++
++  const namesChanged = speakers.some((s) => (names[s] ?? '').trim() !== '' && (names[s] ?? '').trim() !== s);
++
++  return (
++    <Dialog open={open} onOpenChange={onOpenChange}>
++      <DialogContent className="sm:max-w-md">
++        <DialogHeader>
++          <DialogTitle className="flex items-center gap-2">
++            <Users className="h-5 w-5" />
++            Speakers
++          </DialogTitle>
++          <DialogDescription>
++            Find who spoke when in the saved recording. This runs on this computer. A new run
++            replaces the speaker names of this meeting.
++          </DialogDescription>
++        </DialogHeader>
++
++        <div className="space-y-3">
++          <div>
++            <Label className="block text-sm font-medium text-gray-700 mb-1">
++              Number of speakers (empty: automatic)
++            </Label>
++            <Input
++              value={numSpeakers}
++              onChange={(e) => setNumSpeakers(e.target.value)}
++              placeholder="automatic"
++              inputMode="numeric"
++              disabled={running}
++            />
++            <p className="text-xs text-gray-500 mt-1">
++              The automatic count can split one person into two speakers. If you know the
++              number of speakers, type it here.
++            </p>
++          </div>
++          <Button onClick={identify} disabled={running || !countIsValid} className="w-full">
++            {running ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Users className="mr-2 h-4 w-4" />}
++            {running ? 'Identifying speakers...' : 'Identify speakers'}
++          </Button>
++
++          {speakers.length > 0 && (
++            <div className="space-y-2 pt-2 border-t border-gray-200">
++              <p className="text-sm text-gray-600">
++                Rename a speaker. If two speakers get the same name, they become one speaker.
++              </p>
++              {speakers.map((s) => (
++                <div key={s} className="flex items-center gap-2">
++                  <span className="text-xs text-gray-500 w-24 truncate" title={s}>{s}</span>
++                  <Input
++                    value={names[s] ?? ''}
++                    onChange={(e) => setNames({ ...names, [s]: e.target.value })}
++                    disabled={saving || running}
++                  />
++                </div>
++              ))}
++            </div>
++          )}
++        </div>
++
++        <DialogFooter>
++          <Button variant="outline" onClick={() => onOpenChange(false)}>
++            Close
++          </Button>
++          {speakers.length > 0 && (
++            <Button onClick={saveNames} disabled={saving || running || !namesChanged}>
++              {saving ? 'Saving...' : 'Save names'}
++            </Button>
++          )}
++        </DialogFooter>
++      </DialogContent>
++    </Dialog>
++  );
++}
+diff --git a/frontend/src/components/MeetingDetails/TranscriptButtonGroup.tsx b/frontend/src/components/MeetingDetails/TranscriptButtonGroup.tsx
+index bd3901d..ae7bce1 100644
+--- a/frontend/src/components/MeetingDetails/TranscriptButtonGroup.tsx
++++ b/frontend/src/components/MeetingDetails/TranscriptButtonGroup.tsx
+@@ -3,9 +3,10 @@
+ import { useState, useCallback } from 'react';
+ import { Button } from '@/components/ui/button';
+ import { ButtonGroup } from '@/components/ui/button-group';
+-import { Copy, FolderOpen, RefreshCw } from 'lucide-react';
++import { Copy, FolderOpen, RefreshCw, Users } from 'lucide-react';
+ import Analytics from '@/lib/analytics';
+ import { RetranscribeDialog } from './RetranscribeDialog';
++import { SpeakersDialog } from './SpeakersDialog';
+ import { useConfig } from '@/contexts/ConfigContext';
+ 
+ 
+@@ -29,6 +30,7 @@ export function TranscriptButtonGroup({
+ }: TranscriptButtonGroupProps) {
+   const { betaFeatures } = useConfig();
+   const [showRetranscribeDialog, setShowRetranscribeDialog] = useState(false);
++  const [showSpeakersDialog, setShowSpeakersDialog] = useState(false);
+ 
+   const handleRetranscribeComplete = useCallback(async () => {
+     // Refetch transcripts to show the updated data
+@@ -84,8 +86,32 @@ export function TranscriptButtonGroup({
+             <span className="hidden @[22rem]:inline">Enhance</span>
+           </Button>
+         )}
++
++        {/* nixos-transcription patch 0002: speaker identification */}
++        {meetingId && meetingFolderPath && (
++          <Button
++            size="sm"
++            variant="outline"
++            className="px-2 @[22rem]:px-4"
++            onClick={() => setShowSpeakersDialog(true)}
++            disabled={transcriptCount === 0}
++            title="Identify and rename speakers"
++          >
++            <Users className="@[22rem]:mr-2" size={18} />
++            <span className="hidden @[22rem]:inline">Speakers</span>
++          </Button>
++        )}
+       </ButtonGroup>
+ 
++      {meetingId && meetingFolderPath && (
++        <SpeakersDialog
++          open={showSpeakersDialog}
++          onOpenChange={setShowSpeakersDialog}
++          meetingId={meetingId}
++          onChanged={handleRetranscribeComplete}
++        />
++      )}
++
+       {betaFeatures.importAndRetranscribe && meetingId && meetingFolderPath && (
+         <RetranscribeDialog
+           open={showRetranscribeDialog}
+diff --git a/frontend/src/components/MeetingDetails/TranscriptPanel.tsx b/frontend/src/components/MeetingDetails/TranscriptPanel.tsx
+index 3770693..752e6fb 100644
+--- a/frontend/src/components/MeetingDetails/TranscriptPanel.tsx
++++ b/frontend/src/components/MeetingDetails/TranscriptPanel.tsx
+@@ -61,6 +61,7 @@ export function TranscriptPanel({
+       endTime: t.audio_end_time,
+       text: t.text,
+       confidence: t.confidence,
++      speaker: t.speaker,
+     }));
+   }, [transcripts, usePagination, segments]);
+ 
+diff --git a/frontend/src/components/VirtualizedTranscriptView.tsx b/frontend/src/components/VirtualizedTranscriptView.tsx
+index 8b9b092..72312b1 100644
+--- a/frontend/src/components/VirtualizedTranscriptView.tsx
++++ b/frontend/src/components/VirtualizedTranscriptView.tsx
+@@ -69,6 +69,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
+     timestamp,
+     text,
+     confidence,
++    speaker,
+     isStreaming,
+     showConfidence,
+ }: {
+@@ -76,6 +77,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
+     timestamp: number;
+     text: string;
+     confidence?: number;
++    speaker?: string;
+     isStreaming: boolean;
+     showConfidence: boolean;
+ }) {
+@@ -97,6 +99,9 @@ const TranscriptSegment = memo(function TranscriptSegment({
+                     </TooltipContent>
+                 </Tooltip>
+                 <div className="flex-1">
++                    {speaker && (
++                        <span className="block text-xs font-semibold text-blue-700 mb-0.5">{speaker}</span>
++                    )}
+                     {isStreaming ? (
+                         <div className="bg-gray-100 border border-gray-200 rounded-lg px-3 py-2">
+                             <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
+@@ -294,6 +299,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
+                                         timestamp={segment.timestamp}
+                                         text={getDisplayText(segment)}
+                                         confidence={segment.confidence}
++                                        speaker={segment.speaker}
+                                         isStreaming={isStreaming}
+                                         showConfidence={showConfidence}
+                                     />
+@@ -350,6 +356,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
+                                         timestamp={segment.timestamp}
+                                         text={getDisplayText(segment)}
+                                         confidence={segment.confidence}
++                                        speaker={segment.speaker}
+                                         isStreaming={isStreaming}
+                                         showConfidence={showConfidence}
+                                     />
+diff --git a/frontend/src/hooks/meeting-details/useCopyOperations.ts b/frontend/src/hooks/meeting-details/useCopyOperations.ts
+index e126d40..c3a8bfa 100644
+--- a/frontend/src/hooks/meeting-details/useCopyOperations.ts
++++ b/frontend/src/hooks/meeting-details/useCopyOperations.ts
+@@ -87,7 +87,7 @@ export function useCopyOperations({
+     const header = `# Transcript of the Meeting: ${meeting.id} - ${meetingTitle ?? meeting.title}\n\n`;
+     const date = `## Date: ${new Date(meeting.created_at).toLocaleDateString()}\n\n`;
+     const fullTranscript = allTranscripts
+-      .map(t => `${formatTime(t.audio_start_time, t.timestamp)} ${t.text}  `)
++      .map(t => `${formatTime(t.audio_start_time, t.timestamp)} ${t.speaker ? `${t.speaker}: ` : ''}${t.text}  `)
+       .join('\n');
+ 
+     await navigator.clipboard.writeText(header + date + fullTranscript);
+diff --git a/frontend/src/hooks/meeting-details/useSummaryGeneration.ts b/frontend/src/hooks/meeting-details/useSummaryGeneration.ts
+index 6ebaaa2..a657287 100644
+--- a/frontend/src/hooks/meeting-details/useSummaryGeneration.ts
++++ b/frontend/src/hooks/meeting-details/useSummaryGeneration.ts
+@@ -444,7 +444,7 @@ export function useSummaryGeneration({
+ 
+     return {
+       transcriptText: allTranscripts
+-        .map((transcript) => `${formatTime(transcript.audio_start_time, transcript.timestamp)} ${transcript.text}`)
++        .map((transcript) => `${formatTime(transcript.audio_start_time, transcript.timestamp)} ${transcript.speaker ? `${transcript.speaker}: ` : ''}${transcript.text}`)
+         .join('\n'),
+       transcriptTexts: allTranscripts.map((transcript) => transcript.text),
+     };
+diff --git a/frontend/src/hooks/usePaginatedTranscripts.ts b/frontend/src/hooks/usePaginatedTranscripts.ts
+index e0d62d6..a7dab6f 100644
+--- a/frontend/src/hooks/usePaginatedTranscripts.ts
++++ b/frontend/src/hooks/usePaginatedTranscripts.ts
+@@ -37,6 +37,7 @@ function convertTranscriptsToSegments(transcripts: Transcript[]): TranscriptSegm
+         endTime: t.audio_end_time,
+         text: t.text,
+         confidence: t.confidence,
++        speaker: t.speaker,
+     }));
+ }
+ 
+diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
+index dfc5178..1ac5fb2 100644
+--- a/frontend/src/types/index.ts
++++ b/frontend/src/types/index.ts
+@@ -16,6 +16,7 @@ export interface Transcript {
+   audio_start_time?: number; // Seconds from recording start (e.g., 125.3)
+   audio_end_time?: number;   // Seconds from recording start (e.g., 128.6)
+   duration?: number;          // Segment duration in seconds (e.g., 3.3)
++  speaker?: string;           // nixos-transcription patch 0002: speaker label
+ }
+ 
+ export interface TranscriptUpdate {
+@@ -141,4 +142,5 @@ export interface TranscriptSegmentData {
+   endTime?: number; // audio_end_time in seconds
+   text: string;
+   confidence?: number;
++  speaker?: string; // nixos-transcription patch 0002: speaker label
+ }
