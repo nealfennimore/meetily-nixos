@@ -29,7 +29,7 @@ index 0000000..59881e7
 +ALTER TABLE transcript_settings ADD COLUMN openaiCompatibleBaseUrl TEXT;
 +ALTER TABLE transcript_settings ADD COLUMN openaiCompatibleApiKey TEXT;
 diff --git a/frontend/src-tauri/src/api/api.rs b/frontend/src-tauri/src/api/api.rs
-index eec7221..0f447bb 100644
+index eec7221..ee8dc3a 100644
 --- a/frontend/src-tauri/src/api/api.rs
 +++ b/frontend/src-tauri/src/api/api.rs
 @@ -102,6 +102,9 @@ pub struct TranscriptConfig {
@@ -75,19 +75,38 @@ index eec7221..0f447bb 100644
      _auth_token: Option<String>,
  ) -> Result<serde_json::Value, String> {
      log_info!(
-@@ -703,6 +711,15 @@ pub async fn api_save_transcript_config<R: Runtime>(
-         }
+@@ -687,22 +695,22 @@ pub async fn api_save_transcript_config<R: Runtime>(
+     );
+     let pool = state.db_manager.pool();
+ 
+-    if let Err(e) = SettingsRepository::save_transcript_config(pool, &provider, &model).await {
++    // nixos-transcription patch: the save logic is in one function, so that a
++    // test can run it. It also saves the base URL of the OpenAI-compatible
++    // provider, and an empty key clears the key of that provider.
++    if let Err(e) = SettingsRepository::save_transcript_settings(
++        pool,
++        &provider,
++        &model,
++        api_key.as_deref(),
++        base_url.as_deref(),
++    )
++    .await
++    {
+         log_error!("Failed to save transcript config: {}", e);
+         return Err(e.to_string());
      }
  
-+    // nixos-transcription patch: the base URL of the OpenAI-compatible provider.
-+    // None leaves the saved value unchanged; an empty string clears it.
-+    if let Some(url) = base_url {
-+        if let Err(e) = SettingsRepository::save_transcript_base_url(pool, &url).await {
-+            log_error!("Failed to save transcript base URL: {}", e);
-+            return Err(e.to_string());
-+        }
-+    }
-+
+-    if let Some(key) = api_key {
+-        if !key.is_empty() {
+-            log_info!("API key provided, saving for transcript provider...");
+-            if let Err(e) = SettingsRepository::save_transcript_api_key(pool, &provider, &key).await
+-            {
+-                log_error!("Failed to save transcript API key: {}", e);
+-                return Err(e.to_string());
+-            }
+-        }
+-    }
+-
      log_info!("Successfully saved transcript configuration.");
      Ok(
          serde_json::json!({ "status": "success", "message": "Transcript configuration saved successfully" }),
@@ -294,10 +313,10 @@ index 10bd7ca..86f49ea 100644
      validate_transcription_model_ready,
 diff --git a/frontend/src-tauri/src/audio/transcription/openai_compatible_provider.rs b/frontend/src-tauri/src/audio/transcription/openai_compatible_provider.rs
 new file mode 100644
-index 0000000..cf55c2f
+index 0000000..a853de5
 --- /dev/null
 +++ b/frontend/src-tauri/src/audio/transcription/openai_compatible_provider.rs
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,497 @@
 +// audio/transcription/openai_compatible_provider.rs
 +//
 +// Transcription provider for an OpenAI-compatible `/audio/transcriptions`
@@ -395,6 +414,16 @@ index 0000000..cf55c2f
 +        let saved = SettingsRepository::get_transcript_config(pool)
 +            .await
 +            .map_err(|e| format!("Failed to read the transcript settings: {}", e))?;
++        let provider = Self::from_settings_row(saved, model_override)?;
++        provider.log_settings();
++        Ok(provider)
++    }
++
++    /// Build the provider from the saved settings row. See `from_saved_settings`.
++    pub fn from_settings_row(
++        saved: Option<crate::database::models::TranscriptSetting>,
++        model_override: Option<&str>,
++    ) -> Result<Self, String> {
 +        let (base_url, api_key, saved_model) = match saved {
 +            Some(row) => {
 +                let saved_model = if row.provider == PROVIDER_ID { Some(row.model) } else { None };
@@ -408,9 +437,7 @@ index 0000000..cf55c2f
 +            .map(str::to_string)
 +            .or(saved_model)
 +            .unwrap_or_default();
-+        let provider = Self::new(base_url.as_deref().unwrap_or(""), api_key, &model)?;
-+        provider.log_settings();
-+        Ok(provider)
++        Self::new(base_url.as_deref().unwrap_or(""), api_key, &model)
 +    }
 +
 +    fn log_settings(&self) {
@@ -729,6 +756,55 @@ index 0000000..cf55c2f
 +        assert!(err.contains("'text' field"), "{}", err);
 +    }
 +
++    /// Regression test (review of M4): a key that the user clears in the
++    /// settings UI must not go to the new endpoint. The test saves through the
++    /// save path of `api_save_transcript_config` and builds the provider like
++    /// a retranscription job does.
++    #[tokio::test]
++    async fn openai_compatible_cleared_key_is_not_sent_to_a_new_endpoint() {
++        use crate::database::repositories::setting::SettingsRepository;
++        let pool = sqlx::sqlite::SqlitePoolOptions::new()
++            .max_connections(1)
++            .connect("sqlite::memory:")
++            .await
++            .unwrap();
++        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
++
++        SettingsRepository::save_transcript_settings(
++            &pool,
++            PROVIDER_ID,
++            "m",
++            Some("old-secret-key"),
++            Some("https://old.example/v1"),
++        )
++        .await
++        .unwrap();
++
++        // An absent key keeps the saved key.
++        SettingsRepository::save_transcript_settings(&pool, PROVIDER_ID, "m", None, None)
++            .await
++            .unwrap();
++        let row = SettingsRepository::get_transcript_config(&pool).await.unwrap().unwrap();
++        assert_eq!(row.openai_compatible_api_key.as_deref(), Some("old-secret-key"));
++
++        // The UI sends an empty key and a new base URL.
++        let (base, server) = fake_server(200, r#"{"text":"ok"}"#).await;
++        SettingsRepository::save_transcript_settings(&pool, PROVIDER_ID, "m", Some(""), Some(&base))
++            .await
++            .unwrap();
++        let row = SettingsRepository::get_transcript_config(&pool).await.unwrap();
++        assert_eq!(row.as_ref().unwrap().openai_compatible_api_key, None);
++        assert_eq!(
++            SettingsRepository::get_transcript_api_key(&pool, PROVIDER_ID).await.unwrap(),
++            None
++        );
++
++        let provider = OpenAICompatibleProvider::from_settings_row(row, None).unwrap();
++        provider.transcribe(tone(4_000), None).await.unwrap();
++        let req = server.await.unwrap();
++        assert_eq!(req.header("authorization"), None);
++    }
++
 +    #[test]
 +    fn openai_compatible_validates_settings() {
 +        assert!(OpenAICompatibleProvider::new("", None, "m").is_err());
@@ -754,7 +830,7 @@ index 9cc8f57..cf44d72 100644
 +    pub openai_compatible_api_key: Option<String>,
  }
 diff --git a/frontend/src-tauri/src/database/repositories/setting.rs b/frontend/src-tauri/src/database/repositories/setting.rs
-index 79583f9..9ea79c4 100644
+index 79583f9..63bc31f 100644
 --- a/frontend/src-tauri/src/database/repositories/setting.rs
 +++ b/frontend/src-tauri/src/database/repositories/setting.rs
 @@ -184,6 +184,7 @@ impl SettingsRepository {
@@ -765,10 +841,44 @@ index 79583f9..9ea79c4 100644
              _ => {
                  return Err(sqlx::Error::Protocol(
                      format!("Invalid provider: {}", provider).into(),
-@@ -205,6 +206,39 @@ impl SettingsRepository {
+@@ -205,6 +206,73 @@ impl SettingsRepository {
          Ok(())
      }
  
++    /// Save the transcription settings that the settings UI sends
++    /// (nixos-transcription patch; the logic of `api_save_transcript_config`).
++    ///
++    /// `api_key`: None leaves the saved key unchanged. For `openaiCompatible`,
++    /// an empty key clears the saved key, so that an old key never goes to a
++    /// new endpoint. For the other providers, an empty key leaves the saved
++    /// key unchanged, as upstream does.
++    ///
++    /// `base_url`: None leaves the saved value unchanged; an empty value clears it.
++    pub async fn save_transcript_settings(
++        pool: &SqlitePool,
++        provider: &str,
++        model: &str,
++        api_key: Option<&str>,
++        base_url: Option<&str>,
++    ) -> std::result::Result<(), sqlx::Error> {
++        Self::save_transcript_config(pool, provider, model).await?;
++        if let Some(key) = api_key {
++            if !key.is_empty() {
++                Self::save_transcript_api_key(pool, provider, key).await?;
++            } else if provider == "openaiCompatible" {
++                sqlx::query(
++                    "UPDATE transcript_settings SET openaiCompatibleApiKey = NULL WHERE id = '1'",
++                )
++                .execute(pool)
++                .await?;
++            }
++        }
++        if let Some(url) = base_url {
++            Self::save_transcript_base_url(pool, url).await?;
++        }
++        Ok(())
++    }
++
 +    /// Save the base URL of the OpenAI-compatible transcription provider
 +    /// (nixos-transcription patch). An empty value clears it.
 +    pub async fn save_transcript_base_url(
@@ -805,7 +915,7 @@ index 79583f9..9ea79c4 100644
      pub async fn get_transcript_api_key(
          pool: &SqlitePool,
          provider: &str,
-@@ -216,6 +250,7 @@ impl SettingsRepository {
+@@ -216,6 +284,7 @@ impl SettingsRepository {
              "elevenLabs" => "elevenLabsApiKey",
              "groq" => "groqApiKey",
              "openai" => "openaiApiKey",
@@ -813,7 +923,7 @@ index 79583f9..9ea79c4 100644
              _ => {
                  return Err(sqlx::Error::Protocol(
                      format!("Invalid provider: {}", provider).into(),
-@@ -227,8 +262,8 @@ impl SettingsRepository {
+@@ -227,8 +296,8 @@ impl SettingsRepository {
              "SELECT {} FROM transcript_settings WHERE id = '1' LIMIT 1",
              api_key_column
          );
@@ -824,7 +934,7 @@ index 79583f9..9ea79c4 100644
      }
  
      pub async fn delete_api_key(
-@@ -346,3 +381,69 @@ impl SettingsRepository {
+@@ -346,3 +415,69 @@ impl SettingsRepository {
          Ok(())
      }
  }
