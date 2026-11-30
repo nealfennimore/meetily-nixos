@@ -19,7 +19,12 @@
         default = meetily;
       };
 
-      checks.${system} = {
+      checks.${system} = rec {
+        # buzz-gate builds checks.x86_64-linux.default.
+        default = pkgs.linkFarmFromDrvs "nixos-transcription-checks" [
+          hm-module-eval
+          meetily-starts
+        ];
         hm-module-eval = pkgs.callPackage ./checks/hm-module-eval.nix {
           module = self.homeManagerModules.meetily;
           meetily = self.packages.${system}.meetily;
