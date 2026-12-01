@@ -13,7 +13,10 @@ Two engines (M5):
   a base URL: audio.cpp through GoModel, POST
   <origin>/p/audiocpp/audio/transcriptions/details, with the key of that
   provider. Consecutive segments of one speaker with a gap of at most 1 s
-  become one turn. At most 100 MiB in one request (about 54 minutes).
+  become one turn. At most 100 MiB in one request: 16-bit WAV up to
+  about 54 minutes, else 8-bit µ-law WAV up to about 109 minutes (its
+  evidence is from synthetic speech only), else a message to use the
+  local engine.
 - local: the sherpa-onnx C API (pyannote segmentation 3.0 and a speaker
   embedding model).
 
@@ -424,10 +427,10 @@ index 0000000..bb68e78
 +}
 diff --git a/frontend/src-tauri/src/diarization/mod.rs b/frontend/src-tauri/src/diarization/mod.rs
 new file mode 100644
-index 0000000..2997cdd
+index 0000000..22ea98b
 --- /dev/null
 +++ b/frontend/src-tauri/src/diarization/mod.rs
-@@ -0,0 +1,665 @@
+@@ -0,0 +1,679 @@
 +// diarization/mod.rs
 +//
 +// nixos-transcription patch 0002: speaker diarization after the recording.
@@ -962,8 +965,22 @@ index 0000000..2997cdd
 +
 +        let samples = decode_file(Path::new(&wav)).unwrap();
 +        let engine = remote::RemoteEngine::new(&endpoint, Some("test-key".to_string()), remote::REMOTE_MODEL).unwrap();
-+        let turns = engine.diarize(&samples).await.unwrap();
-+        eprintln!("remote diarization turns: {:?}", turns);
++        // The usual limit: the fixture fits as 16-bit, so 16-bit is sent.
++        let (form, turns) = engine.diarize_with_form(&samples).await.unwrap();
++        eprintln!("remote diarization turns ({}): {:?}", form.name(), turns);
++        assert_eq!(form, remote::UploadForm::Pcm16);
++        check_two_speakers(&turns, &truth);
++
++        // A limit between the two sizes: 16-bit does not fit, so µ-law is
++        // sent, and the server gives the same turns within 1 s.
++        let n = samples.len();
++        let max = (remote::UploadForm::Pcm16.wav_bytes(n) + remote::UploadForm::MuLaw.wav_bytes(n)) / 2;
++        let small = remote::RemoteEngine::new(&endpoint, Some("test-key".to_string()), remote::REMOTE_MODEL)
++            .unwrap()
++            .with_max_upload_bytes(max);
++        let (form, turns) = small.diarize_with_form(&samples).await.unwrap();
++        eprintln!("remote diarization turns ({}): {:?}", form.name(), turns);
++        assert_eq!(form, remote::UploadForm::MuLaw);
 +        check_two_speakers(&turns, &truth);
 +
 +        // An unknown model: the HTTP error reaches the user with its status
@@ -1095,10 +1112,10 @@ index 0000000..2997cdd
 +}
 diff --git a/frontend/src-tauri/src/diarization/remote.rs b/frontend/src-tauri/src/diarization/remote.rs
 new file mode 100644
-index 0000000..7226a9d
+index 0000000..6c3e85d
 --- /dev/null
 +++ b/frontend/src-tauri/src/diarization/remote.rs
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,566 @@
 +// diarization/remote.rs
 +//
 +// nixos-transcription patch 0002: the remote speaker diarization engine.
@@ -1107,10 +1124,11 @@ index 0000000..7226a9d
 +// Meetily Pro.
 +//
 +// The route: POST <origin>/p/audiocpp/audio/transcriptions/details, as a
-+// multipart form with `file` (16 kHz mono 16-bit WAV) and `model`. The
-+// origin and the key are the base URL and the key of the transcription
-+// provider `openaiCompatible` (patch 0001). A trailing /v1 of the base URL
-+// is removed, because the passthrough route is not under /v1.
++// multipart form with `file` (16 kHz mono WAV, 16-bit or µ-law: see
++// UploadForm) and `model`. The origin and the key are the base URL and the
++// key of the transcription provider `openaiCompatible` (patch 0001). A
++// trailing /v1 of the base URL is removed, because the passthrough route is
++// not under /v1.
 +//
 +// The response has `sample_rate` and `speaker_turns`, each with
 +// `start_sample`, `end_sample` and `speaker_id`. Its `text` is empty: the
@@ -1132,7 +1150,8 @@ index 0000000..7226a9d
 +
 +/// The largest request body that GoModel accepts: its hard maximum
 +/// (MaxBodySizeLimit of GoModel v0.2.5), which the gomodel host sets. That is
-+/// about 54 minutes of 16 kHz mono 16-bit WAV.
++/// about 54 minutes of 16 kHz mono 16-bit WAV, or about 109 minutes of 8-bit
++/// µ-law WAV.
 +pub const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
 +
 +/// Consecutive segments of one speaker with a gap of at most this many
@@ -1147,6 +1166,112 @@ index 0000000..7226a9d
 +const MAX_ERROR_BODY_CHARS: usize = 300;
 +// The size of a multipart form in addition to the WAV file.
 +const FORM_OVERHEAD_BYTES: usize = 1024;
++// RIFF, fmt (18 bytes, cbSize 0), fact and data headers of a µ-law WAV.
++const MULAW_HEADER_BYTES: usize = 58;
++
++/// The form of the WAV file in the request. The details route of audio.cpp
++/// decodes only WAV (no FLAC, MP3 or Opus), and the diarization model needs
++/// 16 kHz. 16-bit PCM has the most evidence, so it is the first choice.
++/// 8-bit µ-law (G.711) is half the size. It is sent only if 16-bit does not
++/// fit in one request. Its evidence is from synthetic speech only.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum UploadForm {
++    Pcm16,
++    MuLaw,
++}
++
++impl UploadForm {
++    /// The size of the WAV file for `samples` samples.
++    pub fn wav_bytes(self, samples: usize) -> usize {
++        match self {
++            UploadForm::Pcm16 => 44 + samples * 2,
++            // A data chunk of odd size gets one pad byte.
++            UploadForm::MuLaw => MULAW_HEADER_BYTES + samples + (samples & 1),
++        }
++    }
++
++    pub fn name(self) -> &'static str {
++        match self {
++            UploadForm::Pcm16 => "16-bit PCM",
++            UploadForm::MuLaw => "8-bit µ-law",
++        }
++    }
++
++    pub fn encode(self, samples: &[f32]) -> Vec<u8> {
++        match self {
++            UploadForm::Pcm16 => encode_wav_pcm16(samples, SAMPLE_RATE),
++            UploadForm::MuLaw => encode_wav_mulaw(samples, SAMPLE_RATE),
++        }
++    }
++}
++
++/// The form for `samples` samples and a request limit of `max` bytes:
++/// 16-bit if it fits, else µ-law if it fits, else an error for the user.
++pub fn choose_form(samples: usize, max: usize) -> Result<UploadForm, String> {
++    for form in [UploadForm::Pcm16, UploadForm::MuLaw] {
++        if form.wav_bytes(samples) + FORM_OVERHEAD_BYTES <= max {
++            return Ok(form);
++        }
++    }
++    Err(too_large_message(samples, max))
++}
++
++/// G.711 µ-law of one 16-bit sample (the encoder of ITU-T G.711, as in
++/// Sun g711.c: bias 0x84, clip at 32635).
++pub fn linear_to_mulaw(sample: i16) -> u8 {
++    const BIAS: i32 = 0x84;
++    const CLIP: i32 = 32635;
++    let mut v = sample as i32;
++    let sign: u8 = if v < 0 {
++        v = -v;
++        0x80
++    } else {
++        0
++    };
++    let v = v.min(CLIP) + BIAS;
++    // The exponent is the position of the highest set bit above bit 7.
++    let mut exponent: u8 = 7;
++    let mut mask = 0x4000;
++    while exponent > 0 && v & mask == 0 {
++        exponent -= 1;
++        mask >>= 1;
++    }
++    let mantissa = ((v >> (exponent as i32 + 3)) & 0x0F) as u8;
++    !(sign | (exponent << 4) | mantissa)
++}
++
++/// A mono 8-bit µ-law WAV file (format tag 7), with the same sample
++/// conversion as encode_wav_pcm16.
++pub fn encode_wav_mulaw(samples: &[f32], sample_rate: u32) -> Vec<u8> {
++    let data_len = samples.len() as u32;
++    let pad = (samples.len() & 1) as u32;
++    let mut out = Vec::with_capacity(MULAW_HEADER_BYTES + samples.len() + pad as usize);
++    out.extend_from_slice(b"RIFF");
++    out.extend_from_slice(&(MULAW_HEADER_BYTES as u32 - 8 + data_len + pad).to_le_bytes());
++    out.extend_from_slice(b"WAVE");
++    out.extend_from_slice(b"fmt ");
++    out.extend_from_slice(&18u32.to_le_bytes()); // fmt chunk size
++    out.extend_from_slice(&7u16.to_le_bytes()); // µ-law
++    out.extend_from_slice(&1u16.to_le_bytes()); // mono
++    out.extend_from_slice(&sample_rate.to_le_bytes());
++    out.extend_from_slice(&sample_rate.to_le_bytes()); // byte rate
++    out.extend_from_slice(&1u16.to_le_bytes()); // block align
++    out.extend_from_slice(&8u16.to_le_bytes()); // bits per sample
++    out.extend_from_slice(&0u16.to_le_bytes()); // cbSize
++    out.extend_from_slice(b"fact");
++    out.extend_from_slice(&4u32.to_le_bytes());
++    out.extend_from_slice(&data_len.to_le_bytes()); // samples
++    out.extend_from_slice(b"data");
++    out.extend_from_slice(&data_len.to_le_bytes());
++    for s in samples {
++        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
++        out.push(linear_to_mulaw(v));
++    }
++    if pad == 1 {
++        out.push(0);
++    }
++    out
++}
 +
 +/// The details endpoint for a base URL of the `openaiCompatible` provider,
 +/// for example `https://gomodel.example/v1` gives
@@ -1169,18 +1294,31 @@ index 0000000..7226a9d
 +    Ok(format!("{}{}", origin, DETAILS_PATH))
 +}
 +
-+/// The message for a recording that is too large for one request.
-+fn too_large_message(bytes: usize, max: usize) -> String {
-+    let minutes = |b: usize| b as f64 / (SAMPLE_RATE as f64 * 2.0) / 60.0;
++/// The message for a recording that is too large for one request, also in
++/// the smaller µ-law form.
++fn too_large_message(samples: usize, max: usize) -> String {
++    let minutes = |n: usize| n as f64 / SAMPLE_RATE as f64 / 60.0;
++    let max_samples = max.saturating_sub(FORM_OVERHEAD_BYTES + MULAW_HEADER_BYTES);
 +    format!(
-+        "The recording is too long for remote speaker identification: {:.0} minutes ({:.0} MiB). \
++        "The recording is too long for remote speaker identification: {:.0} minutes. \
 +         GoModel accepts at most {:.0} MiB in one request, about {:.0} minutes. \
 +         Use the local engine for this meeting.",
-+        minutes(bytes),
-+        bytes as f64 / 1_048_576.0,
++        minutes(samples),
 +        max as f64 / 1_048_576.0,
-+        minutes(max)
++        minutes(max_samples).floor()
 +    )
++}
++
++/// The WAV file for the request: the chosen form and its bytes. The size of
++/// the bytes is checked again, so that an encoder and a size formula that
++/// disagree cannot send a request above the limit.
++pub fn encode_upload(samples: &[f32], max: usize) -> Result<(UploadForm, Vec<u8>), String> {
++    let form = choose_form(samples.len(), max)?;
++    let wav = form.encode(samples);
++    if wav.len() + FORM_OVERHEAD_BYTES > max {
++        return Err(too_large_message(samples.len(), max));
++    }
++    Ok((form, wav))
 +}
 +
 +fn truncate_chars(s: &str, max: usize) -> String {
@@ -1313,11 +1451,12 @@ index 0000000..7226a9d
 +    /// On an error, nothing changes: the caller writes speakers only after a
 +    /// success.
 +    pub async fn diarize(&self, samples: &[f32]) -> Result<Vec<SpeakerTurn>, String> {
-+        let wav_bytes = 44 + samples.len() * 2;
-+        if wav_bytes + FORM_OVERHEAD_BYTES > self.max_upload_bytes {
-+            return Err(too_large_message(wav_bytes, self.max_upload_bytes));
-+        }
-+        let wav = encode_wav_pcm16(samples, SAMPLE_RATE);
++        Ok(self.diarize_with_form(samples).await?.1)
++    }
++
++    /// As diarize, and also the form of the WAV file that was sent.
++    pub async fn diarize_with_form(&self, samples: &[f32]) -> Result<(UploadForm, Vec<SpeakerTurn>), String> {
++        let (upload_form, wav) = encode_upload(samples, self.max_upload_bytes)?;
 +        let file_part = reqwest::multipart::Part::bytes(wav)
 +            .file_name("audio.wav")
 +            .mime_str("audio/wav")
@@ -1331,8 +1470,9 @@ index 0000000..7226a9d
 +        }
 +        let origin = crate::utils::url_origin_for_log(&self.endpoint);
 +        info!(
-+            "Remote speaker identification: {:.1} s of audio to {} (model {})",
++            "Remote speaker identification: {:.1} s of audio as {} WAV to {} (model {})",
 +            samples.len() as f64 / SAMPLE_RATE as f64,
++            upload_form.name(),
 +            origin,
 +            self.model
 +        );
@@ -1349,7 +1489,7 @@ index 0000000..7226a9d
 +            .await
 +            .map_err(|e| format!("Failed to read the answer of GoModel at {}: {}", origin, e))?;
 +        if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
-+            return Err(too_large_message(wav_bytes, self.max_upload_bytes));
++            return Err(too_large_message(samples.len(), self.max_upload_bytes));
 +        }
 +        if !status.is_success() {
 +            return Err(format!(
@@ -1359,7 +1499,7 @@ index 0000000..7226a9d
 +                truncate_chars(body.trim(), MAX_ERROR_BODY_CHARS)
 +            ));
 +        }
-+        parse_turns(&body)
++        Ok((upload_form, parse_turns(&body)?))
 +    }
 +}
 +
@@ -1383,6 +1523,80 @@ index 0000000..7226a9d
 +        );
 +        assert!(details_endpoint("").is_err());
 +        assert!(details_endpoint("gomodel.example/v1").is_err());
++    }
++
++    /// The size formula of each form is the size of its encoder output, for
++    /// an odd and an even sample count.
++    #[test]
++    fn diarization_remote_form_sizes_match_encoders() {
++        for n in [0usize, 1, 2, 15_999, 16_000] {
++            let samples = vec![0.25f32; n];
++            for form in [UploadForm::Pcm16, UploadForm::MuLaw] {
++                assert_eq!(form.encode(&samples).len(), form.wav_bytes(n), "{:?} with {} samples", form, n);
++            }
++        }
++        let mu = encode_wav_mulaw(&[0.0, 0.5, -0.5], 16_000);
++        assert_eq!(&mu[0..4], b"RIFF");
++        assert_eq!(u32::from_le_bytes(mu[4..8].try_into().unwrap()) as usize, mu.len() - 8);
++        assert_eq!(u16::from_le_bytes(mu[20..22].try_into().unwrap()), 7, "format tag of µ-law");
++        assert_eq!(u16::from_le_bytes(mu[34..36].try_into().unwrap()), 8, "bits per sample");
++        assert_eq!(&mu[50..54], b"data");
++        assert_eq!(u32::from_le_bytes(mu[54..58].try_into().unwrap()), 3);
++    }
++
++    /// The choice at each limit: 16-bit up to the last sample that fits,
++    /// then µ-law up to the last sample that fits, then the message.
++    #[test]
++    fn diarization_remote_choose_form_at_the_limits() {
++        let max = MAX_UPLOAD_BYTES;
++        let last_pcm = (max - FORM_OVERHEAD_BYTES - 44) / 2;
++        assert_eq!(choose_form(0, max), Ok(UploadForm::Pcm16));
++        assert_eq!(choose_form(last_pcm, max), Ok(UploadForm::Pcm16));
++        assert_eq!(choose_form(last_pcm + 1, max), Ok(UploadForm::MuLaw));
++        // The largest µ-law sample count: an even count, because an odd
++        // count gets a pad byte.
++        let room = max - FORM_OVERHEAD_BYTES - MULAW_HEADER_BYTES;
++        let last_mulaw = room - (room & 1);
++        assert_eq!(UploadForm::MuLaw.wav_bytes(last_mulaw) + FORM_OVERHEAD_BYTES, max);
++        assert_eq!(choose_form(last_mulaw, max), Ok(UploadForm::MuLaw));
++        let err = choose_form(last_mulaw + 1, max).unwrap_err();
++        assert!(err.contains("Use the local engine"), "{}", err);
++        // The limits in minutes of 16 kHz audio: about 54 and 109.
++        assert_eq!(last_pcm / 16_000 / 60, 54);
++        assert_eq!(last_mulaw / 16_000 / 60, 109);
++        assert!(err.contains("about 109 minutes"), "{}", err);
++        // A 1-hour meeting goes as µ-law in one request.
++        assert_eq!(choose_form(3600 * 16_000, max), Ok(UploadForm::MuLaw));
++        assert_eq!(choose_form(50 * 60 * 16_000, max), Ok(UploadForm::Pcm16));
++    }
++
++    /// The G.711 µ-law decoder (ITU-T G.711), for the encoder test.
++    fn mulaw_to_linear(u: u8) -> i32 {
++        let u = !u;
++        let t = ((((u & 0x0F) as i32) << 3) + 0x84) << ((u & 0x70) >> 4);
++        if u & 0x80 != 0 {
++            0x84 - t
++        } else {
++            t - 0x84
++        }
++    }
++
++    /// Known G.711 values, and each 16-bit sample decodes back within one
++    /// step of its segment.
++    #[test]
++    fn diarization_remote_mulaw_encoder() {
++        assert_eq!(linear_to_mulaw(0), 0xFF);
++        assert_eq!(linear_to_mulaw(i16::MAX), 0x80);
++        assert_eq!(linear_to_mulaw(i16::MIN), 0x00);
++        assert_eq!(linear_to_mulaw(-1), 0x7F);
++        for v in (i16::MIN..=i16::MAX).step_by(7) {
++            let back = mulaw_to_linear(linear_to_mulaw(v));
++            let v = (v as i32).clamp(-32635, 32635);
++            // The step of the largest segment is 1024.
++            let step = if v.abs() < 128 { 8 } else { 1 << ((v.abs() + 0x84).ilog2() - 3) };
++            assert!((back - v).abs() <= step, "{} decodes as {} (step {})", v, back, step);
++            assert!(back.signum() * v.signum() >= 0, "{} decodes as {}", v, back);
++        }
 +    }
 +
 +    fn seg(start: i64, end: i64, id: &str) -> String {
@@ -1444,7 +1658,8 @@ index 0000000..7226a9d
 +        let engine = RemoteEngine::new("http://127.0.0.1:9/p/audiocpp/audio/transcriptions/details", None, REMOTE_MODEL)
 +            .unwrap()
 +            .with_max_upload_bytes(64 * 1024);
-+        let samples = vec![0.0f32; 16_000 * 3];
++        // 5 s: 80 KB also as µ-law, above the limit of 64 KiB.
++        let samples = vec![0.0f32; 16_000 * 5];
 +        let err = engine.diarize(&samples).await.unwrap_err();
 +        assert!(err.contains("too long"), "{}", err);
 +        assert!(err.contains("Use the local engine"), "{}", err);
