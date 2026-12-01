@@ -23,7 +23,7 @@ Two engines (M5):
 - build.rs: if SHERPA_ONNX_LIB_DIR is set, link libsherpa-onnx-c-api and set
   cfg(sherpa_diarization).
 - New: src/diarization/ (mod.rs, assign.rs, engine.rs, remote.rs) with the
-  commands api_diarize_meeting, api_rename_speaker,
+  commands api_diarize_meeting, api_rename_speakers,
   api_get_meeting_speakers, api_diarization_engines.
 - models.rs, api.rs, meeting.rs: transcripts carry the speaker.
 - UI: SpeakersDialog.tsx (engine choice) and a Speakers button; the
@@ -427,10 +427,10 @@ index 0000000..bb68e78
 +}
 diff --git a/frontend/src-tauri/src/diarization/mod.rs b/frontend/src-tauri/src/diarization/mod.rs
 new file mode 100644
-index 0000000..22ea98b
+index 0000000..fd836a5
 --- /dev/null
 +++ b/frontend/src-tauri/src/diarization/mod.rs
-@@ -0,0 +1,679 @@
+@@ -0,0 +1,780 @@
 +// diarization/mod.rs
 +//
 +// nixos-transcription patch 0002: speaker diarization after the recording.
@@ -628,29 +628,52 @@ index 0000000..22ea98b
 +    })
 +}
 +
-+/// Rename a speaker in one meeting. If `new_name` is already the name of
-+/// another speaker, the two speakers become one. Returns the number of
-+/// changed segments.
-+pub async fn rename_speaker(
-+    pool: &SqlitePool,
-+    meeting_id: &str,
-+    old_name: &str,
-+    new_name: &str,
-+) -> Result<u64, String> {
-+    let new_name = new_name.trim();
-+    if new_name.is_empty() {
-+        return Err("The speaker name must not be empty".to_string());
++/// One rename of the speakers dialog: each segment with the label
++/// `old_name` gets `new_name`.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct SpeakerRename {
++    pub old_name: String,
++    pub new_name: String,
++}
++
++/// Rename the speakers of one meeting, all in one SQL statement. Each rename
++/// applies to the labels before this call, so a swap (Alice to Bob and Bob
++/// to Alice) keeps the two speakers apart. If two speakers get the same new
++/// name, or a new name is the name of a speaker that is not renamed, the
++/// speakers become one. If one name is not valid, nothing changes. Returns
++/// the number of changed segments.
++pub async fn rename_speakers(pool: &SqlitePool, meeting_id: &str, renames: &[SpeakerRename]) -> Result<u64, String> {
++    let mut mapping: Vec<(&str, &str)> = Vec::with_capacity(renames.len());
++    for r in renames {
++        let new_name = r.new_name.trim();
++        if new_name.is_empty() {
++            return Err("The speaker name must not be empty".to_string());
++        }
++        if new_name.chars().count() > 100 {
++            return Err("The speaker name must have at most 100 characters".to_string());
++        }
++        if mapping.iter().any(|(old, _)| *old == r.old_name) {
++            return Err(format!("The speaker {} is renamed two times", r.old_name));
++        }
++        mapping.push((r.old_name.as_str(), new_name));
 +    }
-+    if new_name.chars().count() > 100 {
-+        return Err("The speaker name must have at most 100 characters".to_string());
++    if mapping.is_empty() {
++        return Ok(0);
 +    }
-+    let result = sqlx::query("UPDATE transcripts SET speaker = ? WHERE meeting_id = ? AND speaker = ?")
-+        .bind(new_name)
-+        .bind(meeting_id)
-+        .bind(old_name)
-+        .execute(pool)
-+        .await
-+        .map_err(|e| e.to_string())?;
++    // SQLite evaluates the CASE for each row with the values before the
++    // UPDATE, and one statement is atomic.
++    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("UPDATE transcripts SET speaker = CASE speaker");
++    for (old, new) in &mapping {
++        qb.push(" WHEN ").push_bind(*old).push(" THEN ").push_bind(*new);
++    }
++    qb.push(" END WHERE meeting_id = ").push_bind(meeting_id).push(" AND speaker IN (");
++    let mut sep = qb.separated(", ");
++    for (old, _) in &mapping {
++        sep.push_bind(*old);
++    }
++    qb.push(")");
++    let result = qb.build().execute(pool).await.map_err(|e| e.to_string())?;
 +    Ok(result.rows_affected())
 +}
 +
@@ -745,13 +768,12 @@ index 0000000..22ea98b
 +}
 +
 +#[tauri::command]
-+pub async fn api_rename_speaker(
++pub async fn api_rename_speakers(
 +    state: tauri::State<'_, crate::state::AppState>,
 +    meeting_id: String,
-+    old_name: String,
-+    new_name: String,
++    renames: Vec<SpeakerRename>,
 +) -> Result<u64, String> {
-+    rename_speaker(state.db_manager.pool(), &meeting_id, &old_name, &new_name).await
++    rename_speakers(state.db_manager.pool(), &meeting_id, &renames).await
 +}
 +
 +#[tauri::command]
@@ -837,15 +859,94 @@ index 0000000..22ea98b
 +        assert_eq!(speaker_of(&pool, "x").await, None);
 +
 +        assert_eq!(meeting_speakers(&pool, "m1").await.unwrap(), vec!["Speaker 1", "Speaker 2"]);
-+        assert_eq!(rename_speaker(&pool, "m1", "Speaker 2", "  Alice ").await.unwrap(), 1);
++        assert_eq!(rename_speakers(&pool, "m1", &[rn("Speaker 2", "  Alice ")]).await.unwrap(), 1);
 +        assert_eq!(speaker_of(&pool, "b").await.as_deref(), Some("Alice"));
-+        assert!(rename_speaker(&pool, "m1", "Alice", "   ").await.is_err());
++        assert!(rename_speakers(&pool, "m1", &[rn("Alice", "   ")]).await.is_err());
 +        assert_eq!(meeting_speakers(&pool, "m1").await.unwrap(), vec!["Speaker 1", "Alice"]);
 +
 +        // A second pass replaces the old labels, renamed or not.
 +        let summary = apply_speakers(&pool, "m1", &[turn(0.0, 10.0, 1)]).await.unwrap();
 +        assert_eq!(summary.speakers, vec!["Speaker 1"]);
 +        assert_eq!(speaker_of(&pool, "b").await.as_deref(), Some("Speaker 1"));
++    }
++
++    fn rn(old: &str, new: &str) -> SpeakerRename {
++        SpeakerRename { old_name: old.to_string(), new_name: new.to_string() }
++    }
++
++    /// The labels of segments a, b, c and d of meeting m.
++    async fn labels(pool: &SqlitePool) -> Vec<Option<String>> {
++        let mut out = Vec::new();
++        for id in ["a", "b", "c", "d"] {
++            out.push(speaker_of(pool, id).await);
++        }
++        out
++    }
++
++    fn some(names: &[&str]) -> Vec<Option<String>> {
++        names.iter().map(|n| Some(n.to_string())).collect()
++    }
++
++    /// All renames of one save apply to the labels before the save: a swap
++    /// and a chain keep the speakers apart, a merge is only by intent, and
++    /// one bad name changes nothing.
++    #[tokio::test]
++    async fn diarization_rename_speakers_swap_chain_merge_rollback() {
++        let pool = migrated_pool().await;
++        let segments = [
++            ("a", Some(0.0), Some(1.0)),
++            ("b", Some(1.0), Some(2.0)),
++            ("c", Some(2.0), Some(3.0)),
++            ("d", Some(3.0), Some(4.0)),
++        ];
++        insert_meeting(&pool, "m", &segments).await;
++        insert_meeting(&pool, "other", &[("x", Some(0.0), Some(1.0))]).await;
++        for (id, name) in [("a", "Alice"), ("b", "Bob"), ("c", "Carol"), ("d", "Alice"), ("x", "Alice")] {
++            sqlx::query("UPDATE transcripts SET speaker = ? WHERE id = ?")
++                .bind(name)
++                .bind(id)
++                .execute(&pool)
++                .await
++                .unwrap();
++        }
++
++        // Swap.
++        let n = rename_speakers(&pool, "m", &[rn("Alice", "Bob"), rn("Bob", "Alice")]).await.unwrap();
++        assert_eq!(n, 3);
++        assert_eq!(labels(&pool).await, some(&["Bob", "Alice", "Carol", "Bob"]));
++        // Another meeting does not change.
++        assert_eq!(speaker_of(&pool, "x").await.as_deref(), Some("Alice"));
++
++        // Chain: Bob to Carol and Carol to Dave, in this order and reversed.
++        rename_speakers(&pool, "m", &[rn("Bob", "Carol"), rn("Carol", "Dave")]).await.unwrap();
++        assert_eq!(labels(&pool).await, some(&["Carol", "Alice", "Dave", "Carol"]));
++        rename_speakers(&pool, "m", &[rn("Dave", "Erin"), rn("Carol", "Dave")]).await.unwrap();
++        assert_eq!(labels(&pool).await, some(&["Dave", "Alice", "Erin", "Dave"]));
++
++        // Rotation of three names.
++        rename_speakers(&pool, "m", &[rn("Dave", "Alice"), rn("Alice", "Erin"), rn("Erin", "Dave")]).await.unwrap();
++        assert_eq!(labels(&pool).await, some(&["Alice", "Erin", "Dave", "Alice"]));
++
++        // One bad name: nothing changes, also for the valid renames before it.
++        let before = labels(&pool).await;
++        for bad in [
++            vec![rn("Alice", "Zoe"), rn("Erin", "  ")],
++            vec![rn("Alice", "Zoe"), rn("Erin", &"x".repeat(101))],
++            vec![rn("Alice", "Zoe"), rn("Alice", "Yan")],
++        ] {
++            assert!(rename_speakers(&pool, "m", &bad).await.is_err(), "{:?}", bad);
++            assert_eq!(labels(&pool).await, before, "{:?}", bad);
++        }
++        assert_eq!(rename_speakers(&pool, "m", &[]).await.unwrap(), 0);
++        assert_eq!(labels(&pool).await, before);
++
++        // A merge by intent: two speakers get one name, or a speaker gets
++        // the name of a speaker that is not renamed.
++        rename_speakers(&pool, "m", &[rn("Erin", "Ann"), rn("Dave", "Ann")]).await.unwrap();
++        assert_eq!(labels(&pool).await, some(&["Alice", "Ann", "Ann", "Alice"]));
++        rename_speakers(&pool, "m", &[rn("Ann", "Alice")]).await.unwrap();
++        assert_eq!(labels(&pool).await, some(&["Alice", "Alice", "Alice", "Alice"]));
++        assert_eq!(meeting_speakers(&pool, "m").await.unwrap(), vec!["Alice"]);
 +    }
 +
 +    /// Truth lines "<name> <start> <end>" of the fixture.
@@ -1683,7 +1784,7 @@ index 0000000..6c3e85d
 +    }
 +}
 diff --git a/frontend/src-tauri/src/lib.rs b/frontend/src-tauri/src/lib.rs
-index 43df0ef..23de3f2 100644
+index 43df0ef..bf52dc8 100644
 --- a/frontend/src-tauri/src/lib.rs
 +++ b/frontend/src-tauri/src/lib.rs
 @@ -42,6 +42,8 @@ pub mod audio;
@@ -1701,7 +1802,7 @@ index 43df0ef..23de3f2 100644
              audio::retranscription::is_retranscription_in_progress_command,
 +            // nixos-transcription patch 0002: speaker diarization
 +            diarization::api_diarize_meeting,
-+            diarization::api_rename_speaker,
++            diarization::api_rename_speakers,
 +            diarization::api_get_meeting_speakers,
 +            diarization::api_diarization_engines,
              // Import audio commands
@@ -1709,10 +1810,10 @@ index 43df0ef..23de3f2 100644
              audio::import::validate_audio_file_command,
 diff --git a/frontend/src/components/MeetingDetails/SpeakersDialog.tsx b/frontend/src/components/MeetingDetails/SpeakersDialog.tsx
 new file mode 100644
-index 0000000..6b939ac
+index 0000000..77a1286
 --- /dev/null
 +++ b/frontend/src/components/MeetingDetails/SpeakersDialog.tsx
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,243 @@
 +// nixos-transcription patch 0002: identify and rename the speakers of a
 +// meeting. The pass runs on the saved recording, either remote (audio.cpp
 +// through GoModel) or local (sherpa-onnx).
@@ -1818,18 +1919,20 @@ index 0000000..6b939ac
 +  const saveNames = async () => {
 +    setSaving(true);
 +    try {
-+      for (const oldName of speakers) {
-+        const newName = (names[oldName] ?? '').trim();
-+        if (newName && newName !== oldName) {
-+          await invoke('api_rename_speaker', { meetingId, oldName, newName });
-+        }
++      // All renames go in one call. The backend applies each one to the
++      // names before the save, so a swap keeps the two speakers apart.
++      const renames = speakers
++        .map((oldName) => ({ oldName, newName: (names[oldName] ?? '').trim() }))
++        .filter((r) => r.newName && r.newName !== r.oldName);
++      if (renames.length > 0) {
++        await invoke('api_rename_speakers', { meetingId, renames });
 +      }
 +      toast.success('Speaker names saved');
 +      await loadSpeakers();
 +      await onChanged?.();
 +    } catch (error) {
-+      console.error('Failed to rename a speaker:', error);
-+      toast.error('Failed to rename a speaker', { description: String(error) });
++      console.error('Failed to rename the speakers:', error);
++      toast.error('Failed to rename the speakers', { description: String(error) });
 +    } finally {
 +      setSaving(false);
 +    }
@@ -1867,7 +1970,7 @@ index 0000000..6b939ac
 +                  GoModel (audio.cpp)
 +                  <span className="block text-xs text-gray-500">
 +                    {engines?.remote_available
-+                      ? `The recording goes to ${engines.remote_origin}. At most about 54 minutes.`
++                      ? `The recording goes to ${engines.remote_origin}. Up to about 54 minutes as 16-bit audio. Up to about 109 minutes as 8-bit µ-law audio, which was tested only with synthetic speech. A longer recording needs the local engine.`
 +                      : 'Set the base URL of the OpenAI-compatible transcription provider first.'}
 +                  </span>
 +                </span>
@@ -1924,7 +2027,7 @@ index 0000000..6b939ac
 +          {speakers.length > 0 && (
 +            <div className="space-y-2 pt-2 border-t border-gray-200">
 +              <p className="text-sm text-gray-600">
-+                Rename a speaker. If two speakers get the same name, they become one speaker.
++                Rename a speaker. All names change together when you save, so you can swap two names. If two speakers get the same name, they become one speaker.
 +              </p>
 +              {speakers.map((s) => (
 +                <div key={s} className="flex items-center gap-2">

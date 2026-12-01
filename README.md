@@ -168,7 +168,7 @@ How it works:
 - The local engine is sherpa-onnx (from nixpkgs, through its C API). It uses two models: pyannote segmentation 3.0 (MIT) and the 3D-Speaker CAM++ VoxCeleb model (3D-Speaker is Apache-2.0).
 - Each transcript segment gets the speaker with the largest overlap. A segment with no turn within 1 s gets no label.
 - The labels go into `transcripts.speaker`. The transcript, the copied text, and the summary input show them.
-- If two speakers get the same name, they become one speaker.
+- All new names of one save change together. Thus you can swap two names, for example Alice and Bob. If two speakers get the same name, they become one speaker. If one name is not valid, no name changes.
 
 Limits:
 
