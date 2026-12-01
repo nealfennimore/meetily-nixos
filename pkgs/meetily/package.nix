@@ -6,6 +6,7 @@
   runCommand,
   fetchPnpmDeps,
   nodejs,
+  bun,
   pnpm_10,
   pnpmConfigHook,
   cargo-tauri,
@@ -240,6 +241,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # in-memory SQLite database, the diarization models and fixture, and a
   # real audiocpp_server on 127.0.0.1 for the remote diarization engine.
   doCheck = true;
+  nativeCheckInputs = [ bun ];
   cargoTestFlags = [ "--lib" ];
   checkFlags = [ "openai_compatible" "diarization" ];
   preCheck = ''
@@ -250,6 +252,9 @@ rustPlatform.buildRustPackage (finalAttrs: {
     export MEETILY_DIARIZATION_TEST_AUDIOCPP=${lib.getExe audioCpp}
     export MEETILY_DIARIZATION_TEST_AUDIOCPP_MODEL=${audioCpp.models.nemotron-3-diar}
     export MEETILY_DIARIZATION_TEST_REQUIRED=1
+
+    # The frontend part of patch 0002: the request of the speakers dialog.
+    (cd "$NIX_BUILD_TOP/$sourceRoot/frontend" && HOME=$TMPDIR bun test ./tests/lib/speaker-renames.test.ts)
   '';
 
   # Keep the app and its two sidecars together outside bin/. Meetily looks

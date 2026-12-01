@@ -27,6 +27,8 @@ Two engines (M5):
   api_get_meeting_speakers, api_diarization_engines.
 - models.rs, api.rs, meeting.rs: transcripts carry the speaker.
 - UI: SpeakersDialog.tsx (engine choice) and a Speakers button; the
+  request of the dialog in src/lib/speaker-renames.ts (bun test in
+  tests/lib/speaker-renames.test.ts); the
   transcript shows the label; copy and summary text include it.
 
 diff --git a/frontend/src-tauri/build.rs b/frontend/src-tauri/build.rs
@@ -1810,10 +1812,10 @@ index 43df0ef..bf52dc8 100644
              audio::import::validate_audio_file_command,
 diff --git a/frontend/src/components/MeetingDetails/SpeakersDialog.tsx b/frontend/src/components/MeetingDetails/SpeakersDialog.tsx
 new file mode 100644
-index 0000000..77a1286
+index 0000000..f319301
 --- /dev/null
 +++ b/frontend/src/components/MeetingDetails/SpeakersDialog.tsx
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,250 @@
 +// nixos-transcription patch 0002: identify and rename the speakers of a
 +// meeting. The pass runs on the saved recording, either remote (audio.cpp
 +// through GoModel) or local (sherpa-onnx).
@@ -1832,6 +1834,7 @@ index 0000000..77a1286
 +import { Label } from '../ui/label';
 +import { invoke } from '@tauri-apps/api/core';
 +import { toast } from 'sonner';
++import { planSpeakerRenames } from '@/lib/speaker-renames';
 +
 +type DiarizationEngine = 'remote' | 'local';
 +
@@ -1916,16 +1919,21 @@ index 0000000..77a1286
 +    }
 +  };
 +
++  // The renames of the fields, or the first error. An empty field is an
++  // error: the user deleted that name.
++  const renamePlan = planSpeakerRenames(speakers, names);
++
 +  const saveNames = async () => {
++    if (renamePlan.error) {
++      toast.error('Failed to rename the speakers', { description: renamePlan.error });
++      return;
++    }
 +    setSaving(true);
 +    try {
 +      // All renames go in one call. The backend applies each one to the
 +      // names before the save, so a swap keeps the two speakers apart.
-+      const renames = speakers
-+        .map((oldName) => ({ oldName, newName: (names[oldName] ?? '').trim() }))
-+        .filter((r) => r.newName && r.newName !== r.oldName);
-+      if (renames.length > 0) {
-+        await invoke('api_rename_speakers', { meetingId, renames });
++      if (renamePlan.renames.length > 0) {
++        await invoke('api_rename_speakers', { meetingId, renames: renamePlan.renames });
 +      }
 +      toast.success('Speaker names saved');
 +      await loadSpeakers();
@@ -1938,7 +1946,7 @@ index 0000000..77a1286
 +    }
 +  };
 +
-+  const namesChanged = speakers.some((s) => (names[s] ?? '').trim() !== '' && (names[s] ?? '').trim() !== s);
++  const namesChanged = renamePlan.renames.length > 0;
 +
 +  return (
 +    <Dialog open={open} onOpenChange={onOpenChange}>
@@ -2039,6 +2047,7 @@ index 0000000..77a1286
 +                  />
 +                </div>
 +              ))}
++              {renamePlan.error && <p className="text-sm text-red-600">{renamePlan.error}</p>}
 +            </div>
 +          )}
 +        </div>
@@ -2048,7 +2057,7 @@ index 0000000..77a1286
 +            Close
 +          </Button>
 +          {speakers.length > 0 && (
-+            <Button onClick={saveNames} disabled={saving || running || !namesChanged}>
++            <Button onClick={saveNames} disabled={saving || running || !namesChanged || renamePlan.error !== null}>
 +              {saving ? 'Saving...' : 'Save names'}
 +            </Button>
 +          )}
@@ -2210,6 +2219,51 @@ index e0d62d6..a7dab6f 100644
      }));
  }
  
+diff --git a/frontend/src/lib/speaker-renames.ts b/frontend/src/lib/speaker-renames.ts
+new file mode 100644
+index 0000000..067ea39
+--- /dev/null
++++ b/frontend/src/lib/speaker-renames.ts
+@@ -0,0 +1,39 @@
++// nixos-transcription patch 0002: the request of the speakers dialog.
++//
++// The dialog sends all renames of one save in one call to
++// api_rename_speakers. Each field starts with the current name, so an
++// empty field is a name that the user deleted. That is an error, not "no
++// change": without the error, a save of Alice -> Bob with an empty Bob
++// field merges the two speakers.
++
++export const MAX_SPEAKER_NAME_CHARS = 100;
++
++export interface SpeakerRename {
++  oldName: string;
++  newName: string;
++}
++
++export interface SpeakerRenamePlan {
++  renames: SpeakerRename[];
++  /** The first problem in the fields. If it is set, nothing is sent. */
++  error: string | null;
++}
++
++/** The renames for the fields of the dialog, or the first error. */
++export function planSpeakerRenames(speakers: string[], names: Record<string, string>): SpeakerRenamePlan {
++  const renames: SpeakerRename[] = [];
++  for (const oldName of speakers) {
++    // A speaker with no field entry keeps its name.
++    const newName = (names[oldName] ?? oldName).trim();
++    if (newName === '') {
++      return { renames: [], error: `The new name of ${oldName} must not be empty.` };
++    }
++    if ([...newName].length > MAX_SPEAKER_NAME_CHARS) {
++      return { renames: [], error: `The new name of ${oldName} must have at most ${MAX_SPEAKER_NAME_CHARS} characters.` };
++    }
++    if (newName !== oldName) {
++      renames.push({ oldName, newName });
++    }
++  }
++  return { renames, error: null };
++}
 diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
 index dfc5178..1ac5fb2 100644
 --- a/frontend/src/types/index.ts
@@ -2228,3 +2282,53 @@ index dfc5178..1ac5fb2 100644
    confidence?: number;
 +  speaker?: string; // nixos-transcription patch 0002: speaker label
  }
+diff --git a/frontend/tests/lib/speaker-renames.test.ts b/frontend/tests/lib/speaker-renames.test.ts
+new file mode 100644
+index 0000000..81ce1fe
+--- /dev/null
++++ b/frontend/tests/lib/speaker-renames.test.ts
+@@ -0,0 +1,44 @@
++// nixos-transcription patch 0002: the request of the speakers dialog.
++import { describe, expect, test } from 'bun:test';
++import { planSpeakerRenames } from '../../src/lib/speaker-renames';
++
++describe('planSpeakerRenames', () => {
++  const speakers = ['Alice', 'Bob'];
++
++  test('no change sends nothing', () => {
++    expect(planSpeakerRenames(speakers, { Alice: 'Alice', Bob: ' Bob ' })).toEqual({ renames: [], error: null });
++    expect(planSpeakerRenames(speakers, {})).toEqual({ renames: [], error: null });
++  });
++
++  test('a swap sends both renames', () => {
++    expect(planSpeakerRenames(speakers, { Alice: 'Bob', Bob: 'Alice' })).toEqual({
++      renames: [
++        { oldName: 'Alice', newName: 'Bob' },
++        { oldName: 'Bob', newName: 'Alice' },
++      ],
++      error: null,
++    });
++  });
++
++  test('a merge by intent sends one rename', () => {
++    expect(planSpeakerRenames(speakers, { Alice: ' Bob', Bob: 'Bob' })).toEqual({
++      renames: [{ oldName: 'Alice', newName: 'Bob' }],
++      error: null,
++    });
++  });
++
++  test('an empty field stops the save, also with a valid rename', () => {
++    for (const empty of ['', '   ']) {
++      const plan = planSpeakerRenames(speakers, { Alice: 'Bob', Bob: empty });
++      expect(plan.renames).toEqual([]);
++      expect(plan.error).toContain('Bob must not be empty');
++    }
++  });
++
++  test('a name above 100 characters stops the save', () => {
++    const plan = planSpeakerRenames(speakers, { Alice: 'Bob', Bob: 'x'.repeat(101) });
++    expect(plan.renames).toEqual([]);
++    expect(plan.error).toContain('at most 100 characters');
++    expect(planSpeakerRenames(['A'], { A: 'é'.repeat(100) }).error).toBeNull();
++  });
++});
