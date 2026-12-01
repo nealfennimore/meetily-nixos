@@ -145,8 +145,8 @@ The pass has two engines:
 
 | Engine | Where it runs | Default | Limit |
 |---|---|---|---|
-| GoModel (audio.cpp) | audio.cpp with Nemotron 3 Diarization on fwdesktop, through GoModel | Yes, if the `openaiCompatible` provider has a base URL | 100 MiB in one request: about 54 minutes as 16-bit WAV, about 109 minutes as 8-bit µ-law WAV |
-| This computer (sherpa-onnx) | fw16 | Only without that base URL | No length limit |
+| GoModel (audio.cpp) | audio.cpp with Nemotron 3 Diarization on fwdesktop, through GoModel | Yes, if it has a URL: the speaker URL, or the base URL of the `openaiCompatible` provider | 100 MiB in one request: about 54 minutes as 16-bit WAV, about 109 minutes as 8-bit µ-law WAV |
+| This computer (sherpa-onnx) | fw16 | Only without a URL for the remote engine | No length limit |
 
 To identify the speakers of a meeting:
 
@@ -160,20 +160,35 @@ To identify the speakers of a meeting:
 How it works:
 
 - The pass decodes the saved recording of the meeting. The recording is the mix of the microphone and the system audio, so your own voice is one of the speakers.
-- The remote engine sends the recording as a 16 kHz mono WAV to `POST <origin>/p/audiocpp/audio/transcriptions/details` with the model `nemotron-3-diar`. The audio leaves the computer.
+- The remote engine sends the recording as a 16 kHz mono WAV to the speaker URL, with the speaker model. The audio leaves the computer.
 - The details route of audio.cpp decodes only WAV. It refuses FLAC, MP3, and Opus, and the model needs 16 kHz. The remote engine sends 16-bit PCM if that fits in one request. If it does not fit, the engine sends 8-bit µ-law (G.711), which is half the size.
 - The µ-law form has evidence only from synthetic speech: the 2-speaker fixture below. No real meeting recording was tested with it.
-- The remote engine has no settings of its own. It uses the base URL and the API key of the `openaiCompatible` transcription provider. It removes a trailing `/v1` from the base URL, because the passthrough route of GoModel is not under `/v1`. For example, `https://gomodel.example/v1` gives `https://gomodel.example/p/audiocpp/audio/transcriptions/details`.
+- The remote engine has three settings. See "Settings of the remote engine" below.
 - audio.cpp finds the number of speakers itself, up to 8. It splits one turn into short segments at each pause. The pass joins consecutive segments of one speaker with a gap of at most 1 s.
 - The local engine is sherpa-onnx (from nixpkgs, through its C API). It uses two models: pyannote segmentation 3.0 (MIT) and the 3D-Speaker CAM++ VoxCeleb model (3D-Speaker is Apache-2.0).
 - Each transcript segment gets the speaker with the largest overlap. A segment with no turn within 1 s gets no label.
 - The labels go into `transcripts.speaker`. The transcript, the copied text, and the summary input show them.
 - All new names of one save change together. Thus you can swap two names, for example Alice and Bob. If two speakers get the same name, they become one speaker. If one name is not valid, no name changes.
 
+Settings of the remote engine:
+
+The settings are in Settings, transcription model, in the section "Speaker identification (remote engine)". The section shows for each transcription provider. Each field is optional. If you leave a field empty, the app uses its default.
+
+| Field | Default if empty |
+|---|---|
+| Speaker URL | Derived from the base URL of the `openaiCompatible` transcription provider. The app removes a trailing `/v1`, because the passthrough route of GoModel is not under `/v1`. For example, `https://gomodel.example/v1` gives `https://gomodel.example/p/audiocpp/audio/transcriptions/details`. |
+| Speaker model | `nemotron-3-diar` |
+| Speaker API key | The API key of the `openaiCompatible` transcription provider, but only if the speaker URL has the same scheme, host, and port as its base URL. Otherwise the app sends no key. |
+
+- Enter the full URL of the details route, for example `https://gomodel.example/p/audiocpp/audio/transcriptions/details`. The app uses this URL as you enter it. It does not add a path.
+- A speaker URL that does not start with `http://` or `https://` is refused when you save.
+- The key rule prevents that the app sends your GoModel key to another server. If the speaker server needs a key, enter it in the speaker key field.
+- The settings are in the columns `diarizationDetailsUrl`, `diarizationModel`, and `diarizationApiKey` of the `transcript_settings` table. An empty field is stored as `NULL`.
+
 Limits:
 
 - GoModel accepts at most 100 MiB in one request, its hard maximum. That is about 54 minutes as 16-bit WAV and about 109 minutes as µ-law WAV. For a recording above 109 minutes, the remote engine sends nothing and tells you to use the local engine.
-- If the remote engine fails, the dialog shows the reason: GoModel not reachable, an HTTP error with its status, or a recording that is too long. The transcript and the old speaker names do not change.
+- If the remote engine fails, the dialog shows the reason: the speaker server not reachable, an HTTP error with its status, or a recording that is too long. The transcript and the old speaker names do not change.
 - Local engine: the automatic speaker count can split one person into two speakers. On the test fixture, the default clustering threshold (0.5) gave a third speaker for some alignments of the audio: a shift of 10 ms, 250 ms, or 500 ms. With the count set to 2, all 12 tested shifts gave the 2 correct speakers. If the automatic count splits a person, type the number of speakers and run again, or give the two labels the same name.
 - A new run replaces all speaker names of the meeting, also the names that you typed.
 - Retranscription (**Enhance**) writes new transcript segments without speakers. Run **Speakers** again after it.
@@ -181,7 +196,7 @@ Limits:
 
 The models are fixed-output fetches from Hugging Face (`pkgs/meetily/diarization-models.nix`). The hashes are the LFS sha256 values from the Hugging Face API. The wrapper sets `MEETILY_DIARIZATION_SEGMENTATION_MODEL` and `MEETILY_DIARIZATION_EMBEDDING_MODEL` to the store paths.
 
-The test `diarization_remote_two_speaker_fixture` runs in the package build. It starts a real `audiocpp_server` (`pkgs/audio-cpp`, the same build and model as on fwdesktop) and runs the remote engine against it with the fixture below. It runs the fixture twice: as 16-bit WAV with the usual limit, and as µ-law WAV with a smaller limit that 16-bit does not fit. Each run requires two distinct labels in the order A B A B and each turn boundary within 1 s of the truth. The test also requires an HTTP error for an unknown model. `diarization_remote_choose_form_at_the_limits` checks the choice of the form at each limit of 100 MiB. `diarization_remote_failure_keeps_the_transcript` checks that a failed run leaves the speaker names as they were.
+The test `diarization_remote_two_speaker_fixture` runs in the package build. It starts a real `audiocpp_server` (`pkgs/audio-cpp`, the same build and model as on fwdesktop) and runs the remote engine against it with the fixture below. It runs the fixture twice: as 16-bit WAV with the usual limit, and as µ-law WAV with a smaller limit that 16-bit does not fit. Each run requires two distinct labels in the order A B A B and each turn boundary within 1 s of the truth. The test also requires an HTTP error for an unknown model. `diarization_remote_choose_form_at_the_limits` checks the choice of the form at each limit of 100 MiB. `diarization_remote_failure_keeps_the_transcript` checks that a failed run leaves the speaker names as they were. `diarization_remote_settings_url`, `diarization_remote_settings_model`, and `diarization_remote_settings_key` check the defaults of the three settings and the key rule. `diarization_remote_settings_saved_and_used` saves the settings in the database and runs the remote engine against a local fake server. It checks the path, the model field, and the `Authorization` header of the request.
 
 The test `diarization_two_speaker_fixture` runs in the package build too. Its fixture (`pkgs/meetily/diarization-fixture.nix`) has two synthetic espeak-ng voices in four turns. The test sets the count to 2. It requires two distinct labels in the order A B A B, and each turn boundary within 1 s of the truth.
 
